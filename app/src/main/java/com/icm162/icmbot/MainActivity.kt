@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.View
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -3490,6 +3491,20 @@ private fun ensureVoiceFile(ctx: Context, url: String): File {
     return f
 }
 
+private fun sysBarTopPx(wi: android.view.WindowInsets): Int =
+    if (Build.VERSION.SDK_INT >= 30) {
+        wi.getInsets(android.view.WindowInsets.Type.statusBars()).top
+    } else {
+        @Suppress("DEPRECATION") wi.systemWindowInsetTop
+    }
+
+private fun sysBarBottomPx(wi: android.view.WindowInsets): Int =
+    if (Build.VERSION.SDK_INT >= 30) {
+        wi.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+    } else {
+        @Suppress("DEPRECATION") wi.systemWindowInsetBottom
+    }
+
 private fun findAct(c: Context?): Activity? = when (c) {
     null -> null
     is Activity -> c
@@ -3627,11 +3642,15 @@ fun VideoBar(url: String) {
                 decorFitsSystemWindows = false
             )
         ) {
-            // 弹窗贴到屏幕边，系统栏的留白自己加，做个上限防止读数异常把按钮推出去
-            val topPad = WindowInsets.statusBars.getBottom(LocalDensity.current).dp
-                .coerceIn(0.dp, 60.dp)
-            val bottomPad = WindowInsets.navigationBars.getBottom(LocalDensity.current).dp
-                .coerceIn(0.dp, 64.dp)
+            // 弹窗贴到屏幕边，系统栏的留白自己加；弹窗里 Compose 的 insets 读出来是 0，
+            // 所以直接读 Activity 窗口的 rootWindowInsets，把按钮抬到导航栏上面
+            val actWi = act?.window?.decorView?.rootWindowInsets
+            val topPad = if (actWi == null) 32.dp else with(LocalDensity.current) {
+                sysBarTopPx(actWi).toDp()
+            }.coerceIn(0.dp, 60.dp)
+            val bottomPad = if (actWi == null) 56.dp else with(LocalDensity.current) {
+                sysBarBottomPx(actWi).toDp()
+            }.coerceIn(0.dp, 64.dp) + 16.dp
             Box(
                 Modifier
                     .fillMaxSize()
@@ -3724,7 +3743,7 @@ fun VideoBar(url: String) {
                 Column(
                     Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = bottomPad + 16.dp)
+                        .padding(bottom = bottomPad)
                         .graphicsLayer { alpha = barsAlpha },
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {

@@ -93,6 +93,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -3587,6 +3589,13 @@ fun VideoBar(url: String) {
             onDispose { act?.requestedOrientation = origOri }
         }
         val chipColor = Color(0x88000000)
+        var bars by remember { mutableStateOf(true) }
+        var barTick by remember { mutableStateOf(0) }
+        val barsAlpha by animateFloatAsState(
+            if (bars) 1f else 0f,
+            tween(180),
+            label = "vidBars"
+        )
         val togglePlay: () -> Unit = {
             val v = vv
             if (v != null) {
@@ -3599,21 +3608,70 @@ fun VideoBar(url: String) {
                 }
             }
         }
+        val showBars = {
+            bars = true
+            barTick++
+        }
+        // 3 秒没人动就把顶栏和保存栏渐出
+        LaunchedEffect(bars, barTick) {
+            if (bars) {
+                delay(3000)
+                bars = false
+            }
+        }
         Dialog(
             onDismissRequest = { open = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
-            Column(
+            val topPad = WindowInsets.statusBars.getBottom(LocalDensity.current).dp
+            val bottomPad = WindowInsets.navigationBars.getBottom(LocalDensity.current).dp
+            Box(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
             ) {
-                // 顶栏放在视频外面，避免被 SurfaceView 盖住
+                AndroidView(
+                    factory = { c ->
+                        VideoView(c).apply {
+                            setVideoURI(Uri.parse(url))
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                                start()
+                            }
+                            setOnErrorListener { _, _, _ -> true }
+                            vv = this
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                // 单击切顶栏/保存栏，双击切暂停/播放
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = {
+                                    bars = !bars
+                                    barTick++
+                                },
+                                onDoubleTap = { togglePlay() }
+                            )
+                        }
+                )
+                if (paused) {
+                    Text(
+                        "▶",
+                        color = Color(0xCCFFFFFF),
+                        fontSize = 46.sp,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
                 Row(
                     Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.End,
+                        .align(Alignment.TopEnd)
+                        .padding(top = topPad + 10.dp, end = 12.dp)
+                        .graphicsLayer { alpha = barsAlpha },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -3624,12 +3682,17 @@ fun VideoBar(url: String) {
                             .clip(RoundedCornerShape(10.dp))
                             .background(chipColor)
                             .clickable {
-                                if (land) {
-                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                if (!bars) {
+                                    showBars()
                                 } else {
-                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                    if (land) {
+                                        act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                    } else {
+                                        act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                    }
+                                    land = !land
+                                    barTick++
                                 }
-                                land = !land
                             }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
@@ -3641,45 +3704,21 @@ fun VideoBar(url: String) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(chipColor)
-                            .clickable { open = false }
+                            .clickable {
+                                if (!bars) {
+                                    showBars()
+                                } else {
+                                    open = false
+                                }
+                            }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
-                // 视频区：按原比例缩放适配，不拉伸
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AndroidView(
-                        factory = { c ->
-                            VideoView(c).apply {
-                                setVideoURI(Uri.parse(url))
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                                    start()
-                                }
-                                setOnErrorListener { _, _, _ -> true }
-                                setOnClickListener { togglePlay() }
-                                vv = this
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (paused) {
-                        Text(
-                            "▶",
-                            color = Color(0xCCFFFFFF),
-                            fontSize = 46.sp
-                        )
-                    }
-                }
                 Column(
                     Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bottomPad + 16.dp)
+                        .graphicsLayer { alpha = barsAlpha },
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (tip.isNotEmpty()) {
@@ -3691,7 +3730,9 @@ fun VideoBar(url: String) {
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color(0xCC1B2430))
                             .clickable {
-                                if (Build.VERSION.SDK_INT < 29 &&
+                                if (!bars) {
+                                    showBars()
+                                } else if (Build.VERSION.SDK_INT < 29 &&
                                     ContextCompat.checkSelfPermission(
                                         ctx,
                                         Manifest.permission.WRITE_EXTERNAL_STORAGE
@@ -3700,6 +3741,7 @@ fun VideoBar(url: String) {
                                     permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                                 } else {
                                     startSave()
+                                    barTick++
                                 }
                             }
                             .padding(horizontal = 18.dp, vertical = 9.dp),

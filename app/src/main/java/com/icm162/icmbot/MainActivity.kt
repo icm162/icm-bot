@@ -3694,6 +3694,12 @@ fun SettingsPanel(
         }
         Spacer(Modifier.height(12.dp))
 
+        Text(
+            "当前版本 " + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + "）",
+            color = FaintText,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(start = 4.dp)
+        )
         Spacer(Modifier.height(8.dp))
         var updBusy by remember { mutableStateOf(false) }
         var updText by remember { mutableStateOf("") }

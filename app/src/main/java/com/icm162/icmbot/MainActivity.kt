@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.View
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -26,7 +27,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -167,6 +171,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
@@ -3483,8 +3488,63 @@ private fun ensureVoiceFile(ctx: Context, url: String): File {
     return f
 }
 
+private fun findAct(c: Context?): Activity? = when (c) {
+    null -> null
+    is Activity -> c
+    is ContextWrapper -> findAct(c.baseContext)
+    else -> null
+}
+
+// 存视频到相册，成功返回 null，失败返回原因
+private fun saveVideoToGallery(ctx: Context, url: String): String? {
+    val tmp = File(ctx.cacheDir, "icmbot_vid_${System.currentTimeMillis()}.mp4")
+    return try {
+        val req = Request.Builder().url(url).get().build()
+        DOWNLOAD_HTTP.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
+            val body = r.body ?: throw RuntimeException("空响应")
+            tmp.outputStream().use { out -> body.byteStream().copyTo(out) }
+        }
+        val name = "icmbot_${System.currentTimeMillis()}.mp4"
+        if (Build.VERSION.SDK_INT >= 29) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/icmbot")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = ctx.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+                ?: return "无法写入相册"
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { out -> tmp.inputStream().copyTo(out) }
+                    ?: return "打不开输出流"
+                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                ctx.contentResolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                runCatching { ctx.contentResolver.delete(uri, null, null) }
+                return e.message ?: e.javaClass.simpleName
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) return "没有存储权限"
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "icmbot")
+            if (!dir.exists() && !dir.mkdirs()) return "建目录失败"
+            val f = File(dir, name)
+            tmp.copyTo(f, overwrite = true)
+            MediaScannerConnection.scanFile(ctx, arrayOf(f.absolutePath), arrayOf("video/mp4"), null)
+        }
+        null
+    } catch (e: Exception) {
+        e.message ?: e.javaClass.simpleName
+    } finally {
+        runCatching { tmp.delete() }
+    }
+}
+
 @Composable
 fun VideoBar(url: String) {
+    val ctx = LocalContext.current
     var open by remember(url) { mutableStateOf(false) }
     Box(
         Modifier
@@ -3502,37 +3562,156 @@ fun VideoBar(url: String) {
         }
     }
     if (open) {
-        Dialog(onDismissRequest = { open = false }) {
+        val act = remember { findAct(ctx) }
+        val origOri = remember { act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+        var land by remember { mutableStateOf(false) }
+        var paused by remember { mutableStateOf(false) }
+        var saving by remember { mutableStateOf(false) }
+        var tip by remember { mutableStateOf("") }
+        var vv by remember { mutableStateOf<VideoView?>(null) }
+        val scope = rememberCoroutineScope()
+        val startSave: () -> Unit = {
+            if (!saving) {
+                saving = true
+                tip = ""
+                scope.launch {
+                    val err = withContext(Dispatchers.IO) { saveVideoToGallery(ctx, url) }
+                    saving = false
+                    tip = if (err == null) "已保存到相册" else "保存失败：$err"
+                }
+            }
+        }
+        val permLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted -> if (granted) startSave() }
+        DisposableEffect(Unit) {
+            onDispose { act?.requestedOrientation = origOri }
+        }
+        val chipColor = Color(0x88000000)
+        Dialog(
+            onDismissRequest = { open = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
             Box(
                 Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .fillMaxSize()
                     .background(Color.Black)
             ) {
                 AndroidView(
                     factory = { c ->
-                        VideoView(c).apply {
+                        object : VideoView(c) {
+                            override fun onMeasure(w: Int, h: Int) {
+                                super.onMeasure(w, h)
+                                setMeasuredDimension(View.MeasureSpec.getSize(w), View.MeasureSpec.getSize(h))
+                            }
+                        }.apply {
                             setVideoURI(Uri.parse(url))
-                            setOnPreparedListener { mp -> mp.isLooping = false; start() }
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                start()
+                            }
                             setOnErrorListener { _, _, _ -> true }
+                            vv = this
                         }
                     },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
+                    modifier = Modifier.fillMaxSize()
                 )
-                Text(
-                    "关闭",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    modifier = Modifier
+                // 轻点切暂停/播放
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clickable {
+                            val v = vv ?: return@clickable
+                            if (v.isPlaying) {
+                                v.pause()
+                                paused = true
+                            } else {
+                                v.start()
+                                paused = false
+                            }
+                        }
+                )
+                if (paused) {
+                    Text(
+                        "▶",
+                        color = Color(0xCCFFFFFF),
+                        fontSize = 46.sp,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
+                Row(
+                    Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x88000000))
-                        .clickable { open = false }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                )
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (land) "竖屏" else "横屏",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(chipColor)
+                            .clickable {
+                                if (land) {
+                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                } else {
+                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                }
+                                land = !land
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "退出",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(chipColor)
+                            .clickable { open = false }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (tip.isNotEmpty()) {
+                        Text(tip, color = Color(0xFF8FA3B8), fontSize = 11.sp)
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Color(0xCC1B2430))
+                            .clickable {
+                                if (Build.VERSION.SDK_INT < 29 &&
+                                    ContextCompat.checkSelfPermission(
+                                        ctx,
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                } else {
+                                    startSave()
+                                }
+                            }
+                            .padding(horizontal = 18.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FloppyIcon(Accent)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (saving) "保存中…" else "保存",
+                            color = TextColor,
+                            fontSize = 14.sp
+                        )
+                    }
+                }
             }
         }
     }

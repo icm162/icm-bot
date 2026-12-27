@@ -2970,13 +2970,18 @@ fun ToolIcon(m: MenuItem, imageLoader: ImageLoader, color: Color) {
                 modifier = Modifier.size(18.dp)
             )
         }
-        else -> Text(
-            m.title.take(1),
-            color = color,
-            fontSize = 12.sp,
-            maxLines = 1,
-            softWrap = false
-        )
+        else -> Box(
+            Modifier.size(17.dp).border(1.4.dp, color, RoundedCornerShape(4.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                m.title.take(1),
+                color = color,
+                fontSize = 10.sp,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 

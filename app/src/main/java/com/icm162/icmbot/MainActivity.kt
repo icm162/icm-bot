@@ -3530,6 +3530,7 @@ fun VideoBar(url: String) {
     }
 }
 
+@Composable
 fun VoiceBar(url: String) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()

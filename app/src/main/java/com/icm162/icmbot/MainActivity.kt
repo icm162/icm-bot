@@ -1031,7 +1031,8 @@ private fun sha256Hex(b: ByteArray): String =
 
 private fun fetchImageBytes(src: String): ByteArray {
     if (src.startsWith("http")) {
-        val res = HTTP.newCall(Request.Builder().url(src).build()).execute()
+        // 可能是外部 CDN 的图，走不钉扎的图片客户端
+        val res = IMG_HTTP.newCall(Request.Builder().url(src).build()).execute()
         res.use {
             if (!it.isSuccessful) throw RuntimeException("HTTP ${it.code}")
             return it.body?.bytes() ?: throw RuntimeException("空响应")

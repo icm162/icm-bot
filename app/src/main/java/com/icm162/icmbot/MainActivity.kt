@@ -2070,9 +2070,14 @@ fun App() {
                             Text(
                                 if (unreadCount > 99) "99+" else "$unreadCount",
                                 color = Color.White,
-                                fontSize = 9.sp,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                textAlign = TextAlign.Center,
+                                style = TextStyle(
+                                    fontSize = 9.sp,
+                                    lineHeight = 9.sp,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                )
                             )
                         }
                     }

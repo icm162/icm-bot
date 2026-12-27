@@ -2645,6 +2645,9 @@ fun Bubble(
             Spacer(Modifier.width(6.dp))
         }
         Column(
+            horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+        ) {
+        Column(
             Modifier
                 .widthIn(max = 290.dp)
                 .clip(shape)
@@ -2718,6 +2721,16 @@ fun Bubble(
                     }
                 )
             }
+        }
+        if (m.ts > 0) {
+            Text(
+                fmtFullTime(m.ts),
+                color = FaintText,
+                fontSize = 8.sp,
+                lineHeight = 11.sp,
+                modifier = Modifier.padding(top = 2.dp, start = 4.dp, end = 4.dp)
+            )
+        }
         }
         MsgMenu(m.starred, onToggleStar, onQuote)
     }
@@ -3946,6 +3959,10 @@ fun SettingsPanel(
         }
     }
 }
+
+private fun fmtFullTime(ts: Long): String =
+    if (ts <= 0) "" else java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        .format(java.util.Date(ts))
 
 private fun fmtTime(ts: Long): String =
     if (ts <= 0) "" else java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())

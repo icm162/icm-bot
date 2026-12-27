@@ -2897,27 +2897,16 @@ private suspend fun LazyListState.animateToRealBottom() {
     if (hidden > 0) animateScrollBy(hidden.toFloat())
 }
 
-// ---------- App 自更新：走镜像站，不经网关 ----------
+// ---------- App 自更新：自己挑来源，不再满世界探版本号 ----------
 private const val UPDATE_REPO = "icm162/icm-bot"
-// 实测：gh-proxy 最快，ghfast 时常连不上，ghproxy.net 只有十几 KB/s，放最后
-private val UPDATE_MIRRORS = listOf(
-    "https://gh-proxy.com/https://github.com/$UPDATE_REPO/releases/download",
-    "https://ghfast.top/https://github.com/$UPDATE_REPO/releases/download",
-    "https://github.com/$UPDATE_REPO/releases/download",
-    "https://ghproxy.net/https://github.com/$UPDATE_REPO/releases/download"
+// github 的 latest/download 路径，直接指向最新 release 的 apk
+private val UPDATE_LATEST = "https://github.com/$UPDATE_REPO/releases/latest/download/icmbot.apk"
+private val UPDATE_SOURCES = listOf(
+    "官方站 github.com" to UPDATE_LATEST,
+    "镜像 gh-proxy.com" to "https://gh-proxy.com/$UPDATE_LATEST",
+    "镜像 ghfast.top" to "https://ghfast.top/$UPDATE_LATEST",
+    "镜像 ghproxy.net" to "https://ghproxy.net/$UPDATE_LATEST"
 )
-
-private fun updateApkUrl(mirror: String, code: Int): String =
-    mirror.trimEnd('/') + "/v" + code + "/icmbot.apk"
-
-// 更新走的是公网镜像，不能用带证书钉扎的 HTTP，也不能带上 Token
-private val UPDATE_HTTP: OkHttpClient by lazy {
-    OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .build()
-}
 
 // 下载 apk 走这个：10MB 的包走镜像可能要几十秒，不能设总超时
 private val DOWNLOAD_HTTP: OkHttpClient by lazy {
@@ -2929,39 +2918,31 @@ private val DOWNLOAD_HTTP: OkHttpClient by lazy {
         .build()
 }
 
-// 只看这个版本号的 apk 在不在，不下东西
-private fun updateExists(url: String): Boolean = runCatching {
-    val head = Request.Builder().url(url).head().build()
-    val h = UPDATE_HTTP.newCall(head).execute().use { r -> r.isSuccessful to r.code }
-    if (h.first) return@runCatching true
-    if (h.second != 405 && h.second != 403) return@runCatching false
-    // 镜像不支持 HEAD 就退一步，只要一个字节
-    val get = Request.Builder().url(url).header("Range", "bytes=0-0").get().build()
-    UPDATE_HTTP.newCall(get).execute().use { r -> r.isSuccessful }
-}.getOrDefault(false)
-
-// 从当前版本往上逐个探存在性，返回最大存在的版本号和能用的镜像
-private suspend fun updateLatest(cur: Int): Pair<Int, String> = withContext(Dispatchers.IO) {
-    // 每个镜像并发探 1..25，谁先有命中就用谁
-    for (m in UPDATE_MIRRORS) {
-        val found = coroutineScope {
-            (1..25).map { d ->
-                async(Dispatchers.IO) {
-                    val c = cur + d
-                    if (updateExists(updateApkUrl(m, c))) c else 0
-                }
-            }.awaitAll()
-        }
-        val top = found.maxOrNull() ?: 0
-        if (top > cur) return@withContext top to m
-    }
-    0 to ""
+// 走自家网关（自签证书 + 钉扎）下载服务器分发的 apk
+private val GW_DOWNLOAD_HTTP: OkHttpClient by lazy {
+    HTTP.newBuilder()
+        .callTimeout(0, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
 }
 
-private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Float) -> Unit) =
-    withContext(Dispatchers.IO) {
+// 从 apk 里读 versionCode / versionName，用来判断是不是比当前新
+private fun apkInfo(ctx: Context, f: File): Pair<Int, String> = runCatching {
+    val ai = ctx.packageManager.getPackageArchiveInfo(f.absolutePath, 0)
+        ?: return@runCatching 0 to ""
+    val code = if (Build.VERSION.SDK_INT >= 28) ai.longVersionCode.toInt()
+    else @Suppress("DEPRECATION") ai.versionCode
+    code to (ai.versionName ?: "")
+}.getOrDefault(0 to "")
+
+private suspend fun downloadApk(
+    url: String,
+    dest: File,
+    client: OkHttpClient = DOWNLOAD_HTTP,
+    onProgress: suspend (Float) -> Unit
+) = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url).get().build()
-        DOWNLOAD_HTTP.newCall(req).execute().use { r ->
+        client.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
             val body = r.body ?: throw RuntimeException("空响应")
             val total = body.contentLength()
@@ -2994,21 +2975,6 @@ private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Fl
             }
         }
     }
-
-// 下载失败就换下一个镜像重来
-private suspend fun downloadApkAny(code: Int, preferred: String, dest: File, onProgress: suspend (Float) -> Unit) {
-    var lastErr: Exception? = null
-    for (m in listOf(preferred) + UPDATE_MIRRORS.filter { it != preferred }) {
-        try {
-            runCatching { if (dest.exists()) dest.delete() }
-            downloadApk(updateApkUrl(m, code), dest, onProgress)
-            return
-        } catch (e: Exception) {
-            lastErr = e
-        }
-    }
-    throw lastErr ?: RuntimeException("下载失败")
-}
 
 private fun installApk(ctx: Context, file: File) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
@@ -4161,47 +4127,58 @@ fun SettingsPanel(
         )
         Spacer(Modifier.height(8.dp))
         var updBusy by remember { mutableStateOf(false) }
+        var updOpen by remember { mutableStateOf(false) }
         var updText by remember { mutableStateOf("") }
         var updProgress by remember { mutableStateOf(0f) }
         var updDownloading by remember { mutableStateOf(false) }
-        // 检查/下载/安装期间不让屏幕熄掉
+        var updCustom by remember { mutableStateOf("") }
+        // 下载/安装期间不让屏幕熄掉
         val updView = LocalView.current
         DisposableEffect(updBusy) {
             updView.keepScreenOn = updBusy
             onDispose { updView.keepScreenOn = false }
+        }
+        val startUpdate: (String, Boolean) -> Unit = { src, viaGateway ->
+            if (!updBusy) {
+                updBusy = true
+                updDownloading = true
+                updProgress = 0f
+                updText = "下载中…"
+                scope.launch {
+                    try {
+                        val f = File(ctx.cacheDir, "update/icmbot-latest.apk")
+                        runCatching { if (f.exists()) f.delete() }
+                        if (viaGateway) {
+                            downloadApk(
+                                url.trimEnd('/') + "/api/apk/download",
+                                f,
+                                GW_DOWNLOAD_HTTP
+                            ) { p -> updProgress = p }
+                        } else {
+                            downloadApk(src, f) { p -> updProgress = p }
+                        }
+                        updDownloading = false
+                        val (code, name) = apkInfo(ctx, f)
+                        if (code in 1..BuildConfig.VERSION_CODE) {
+                            updText = "已经是最新（v$name），不重复装"
+                        } else {
+                            updText = "下好了 v$name，正在装…"
+                            installApk(ctx, f)
+                        }
+                    } catch (e: Exception) {
+                        updDownloading = false
+                        updText = "下载失败：" + (e.message ?: e.javaClass.simpleName)
+                    }
+                    updBusy = false
+                }
+            }
         }
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF111A24))
-                .clickable(enabled = !updBusy) {
-                    updBusy = true
-                    updDownloading = false
-                    updProgress = 0f
-                    updText = "检查中…"
-                    scope.launch {
-                        try {
-                            val (latest, mirror) = updateLatest(BuildConfig.VERSION_CODE)
-                            if (latest <= BuildConfig.VERSION_CODE) {
-                                updText = "已是最新版本"
-                            } else {
-                                updText = "发现新版本 $latest，下载中…"
-                                updDownloading = true
-                                val f = File(ctx.cacheDir, "update/icmbot-$latest.apk")
-                                runCatching { if (f.exists()) f.delete() }
-                                downloadApkAny(latest, mirror, f) { p -> updProgress = p }
-                                updDownloading = false
-                                updText = "下载完成，正在安装…"
-                                installApk(ctx, f)
-                            }
-                        } catch (e: Exception) {
-                            updDownloading = false
-                            updText = "更新失败：" + (e.message ?: e.javaClass.simpleName)
-                        }
-                        updBusy = false
-                    }
-                }
+                .clickable(enabled = !updBusy) { updOpen = !updOpen }
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -4222,6 +4199,74 @@ fun SettingsPanel(
                     color = Accent,
                     strokeWidth = 2.dp
                 )
+            } else {
+                Text(if (updOpen) "收起 ﹀" else "选来源 ﹀", color = Accent, fontSize = 13.sp)
+            }
+        }
+        if (updOpen && !updBusy) {
+            Spacer(Modifier.height(6.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF111A24))
+            ) {
+                UPDATE_SOURCES.forEach { (label, link) ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { startUpdate(link, false) }
+                            .padding(horizontal = 12.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, color = TextColor, fontSize = 14.sp)
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = url.isNotBlank()) { startUpdate("", true) }
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "自家服务器分发",
+                        color = if (url.isNotBlank()) TextColor else FaintText,
+                        fontSize = 14.sp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (url.isNotBlank()) "走上面填的网关" else "先填网关地址",
+                        color = FaintText,
+                        fontSize = 11.sp
+                    )
+                }
+                OutlinedTextField(
+                    value = updCustom,
+                    onValueChange = { updCustom = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    singleLine = true,
+                    label = { Text("自定义 apk 地址", fontSize = 11.sp) }
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = updCustom.isNotBlank()) {
+                            var u = updCustom.trim()
+                            if (!u.startsWith("http")) u = "https://$u"
+                            startUpdate(u, false)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "从自定义地址下载",
+                        color = if (updCustom.isNotBlank()) Accent else FaintText,
+                        fontSize = 14.sp
+                    )
+                }
             }
         }
         if (updDownloading) {

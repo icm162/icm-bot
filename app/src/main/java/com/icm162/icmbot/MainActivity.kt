@@ -180,6 +180,7 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalFocusManager
@@ -2975,9 +2976,14 @@ fun ToolIcon(m: MenuItem, imageLoader: ImageLoader, color: Color) {
             Text(
                 m.title.take(1),
                 color = color,
-                fontSize = 10.sp,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                textAlign = TextAlign.Center,
+                style = TextStyle(
+                    fontSize = 10.sp,
+                    lineHeight = 10.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
             )
         }
     }

@@ -3622,10 +3622,16 @@ fun VideoBar(url: String) {
         }
         Dialog(
             onDismissRequest = { open = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
         ) {
+            // 弹窗贴到屏幕边，系统栏的留白自己加，做个上限防止读数异常把按钮推出去
             val topPad = WindowInsets.statusBars.getBottom(LocalDensity.current).dp
+                .coerceIn(0.dp, 60.dp)
             val bottomPad = WindowInsets.navigationBars.getBottom(LocalDensity.current).dp
+                .coerceIn(0.dp, 64.dp)
             Box(
                 Modifier
                     .fillMaxSize()

@@ -3593,7 +3593,7 @@ fun VideoBar(url: String) {
         var barTick by remember { mutableStateOf(0) }
         val barsAlpha by animateFloatAsState(
             if (bars) 1f else 0f,
-            tween(180),
+            tween(200),
             label = "vidBars"
         )
         val togglePlay: () -> Unit = {

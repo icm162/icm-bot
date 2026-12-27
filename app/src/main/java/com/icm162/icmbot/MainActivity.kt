@@ -3650,7 +3650,7 @@ fun VideoBar(url: String) {
             }.coerceIn(0.dp, 60.dp)
             val bottomPad = if (actWi == null) 56.dp else with(LocalDensity.current) {
                 sysBarBottomPx(actWi).toDp()
-            }.coerceIn(0.dp, 64.dp) + 16.dp
+            }.coerceIn(0.dp, 64.dp) + 76.dp
             Box(
                 Modifier
                     .fillMaxSize()

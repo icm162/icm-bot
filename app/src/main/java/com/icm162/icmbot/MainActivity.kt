@@ -357,9 +357,44 @@ private val POLL_HTTP: OkHttpClient by lazy {
         .build()
 }
 
+// 图片专用客户端：表情包从服务器 /media 来、网图（xhs 等）来自外部 CDN。
+// 服务器那台是自签证书，外部图又不能用钉扎，所以这里单独一套：都放行，只有访问
+// 自己服务器时才带设备头。
+private val IMG_HTTP: OkHttpClient by lazy {
+    val trust = object : X509TrustManager {
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+    val ssl = SSLContext.getInstance("TLS")
+    ssl.init(null, arrayOf<X509TrustManager>(trust), SecureRandom())
+    OkHttpClient.Builder()
+        .sslSocketFactory(ssl.socketFactory, trust)
+        .hostnameVerifier { _, _ -> true }
+        .addInterceptor { chain ->
+            val origin = chain.request()
+            val srv = runCatching { Uri.parse(getUrl(APP_CTX)).host }.getOrNull()
+            if (origin.url.host == srv) {
+                val b = origin.newBuilder()
+                if (origin.header("X-Device-Id") == null) {
+                    b.header("X-Device-Id", getDevice(APP_CTX))
+                }
+                if (origin.header("X-Token") == null) {
+                    b.header("X-Token", getToken(APP_CTX))
+                }
+                chain.proceed(b.build())
+            } else {
+                chain.proceed(origin)
+            }
+        }
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+}
+
 private fun buildImageLoader(ctx: Context): ImageLoader =
     ImageLoader.Builder(ctx)
-        .okHttpClient { HTTP }
+        .okHttpClient { IMG_HTTP }
         .components {
             if (Build.VERSION.SDK_INT >= 28) {
                 add(ImageDecoderDecoder.Factory())

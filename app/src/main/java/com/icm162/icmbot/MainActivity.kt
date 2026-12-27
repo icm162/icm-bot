@@ -15,6 +15,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +86,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
@@ -163,6 +165,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
@@ -614,7 +617,8 @@ data class Msg(
     val id: Long = 0,
     val ts: Long = 0,
     val audioUrl: String? = null,
-    val failed: String? = null
+    val failed: String? = null,
+    val videoUrl: String? = null
 )
 
 private fun parseImages(raw: String?): List<String> {
@@ -644,7 +648,7 @@ private fun dbNameOf(model: String): String =
     if (model == DEF_MODEL) DB_NAME else "chat_$model.db"
 
 internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
-    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 3) {
+    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 4) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE msg(" +
@@ -655,6 +659,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                     "starred INTEGER NOT NULL DEFAULT 0," +
                     "ts INTEGER NOT NULL DEFAULT 0," +
                     "audio_url TEXT," +
+                    "video_url TEXT," +
                     "failed TEXT)"
             )
             db.execSQL("CREATE INDEX idx_msg_ts ON msg(id)")
@@ -663,6 +668,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
             if (old < 2) db.execSQL("ALTER TABLE msg ADD COLUMN audio_url TEXT")
             if (old < 3) db.execSQL("ALTER TABLE msg ADD COLUMN failed TEXT")
+            if (old < 4) db.execSQL("ALTER TABLE msg ADD COLUMN video_url TEXT")
         }
     }
 
@@ -680,6 +686,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             val iTs = it.getColumnIndex("ts")
             val iAudio = it.getColumnIndex("audio_url")
             val iFail = it.getColumnIndex("failed")
+            val iVideo = it.getColumnIndex("video_url")
             fun str(i: Int): String? = if (i >= 0 && !it.isNull(i)) it.getString(i) else null
             while (it.moveToNext()) {
                 out.add(
@@ -691,7 +698,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                         id = if (iId >= 0) it.getLong(iId) else 0,
                         ts = if (iTs >= 0) it.getLong(iTs) else 0,
                         audioUrl = str(iAudio),
-                        failed = str(iFail)
+                        failed = str(iFail),
+                        videoUrl = str(iVideo)
                     )
                 )
             }
@@ -704,7 +712,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         text: String,
         imageUrl: String? = null,
         starred: Boolean = false,
-        audioUrl: String? = null
+        audioUrl: String? = null,
+        videoUrl: String? = null
     ): Msg {
         val ts = System.currentTimeMillis()
         val v = ContentValues().apply {
@@ -714,9 +723,10 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             put("starred", if (starred) 1 else 0)
             put("ts", ts)
             put("audio_url", audioUrl)
+            put("video_url", videoUrl)
         }
         val id = w.insert("msg", null, v)
-        return Msg(role, text, imageUrl, starred, id, ts, audioUrl)
+        return Msg(role, text, imageUrl, starred, id, ts, audioUrl, videoUrl = videoUrl)
     }
 
     fun setStar(id: Long, starred: Boolean) {
@@ -904,6 +914,7 @@ private fun exportChatJson(ctx: Context, model: String): String {
         o.put("text", m.text)
         if (!m.imageUrl.isNullOrBlank()) o.put("images", JSONArray(parseImages(m.imageUrl)))
         if (!m.audioUrl.isNullOrBlank()) o.put("audio", m.audioUrl)
+        if (!m.videoUrl.isNullOrBlank()) o.put("video", m.videoUrl)
         if (m.starred) o.put("starred", true)
         if (!m.failed.isNullOrBlank()) o.put("failed", m.failed)
         o.put("ts", m.ts)
@@ -1140,6 +1151,7 @@ private fun parseParts(j: JSONObject): List<Part> {
             "text" -> out.add(Part("text", o.optString("text"), ""))
             "image" -> out.add(Part("image", "", o.optString("url")))
             "audio" -> out.add(Part("audio", "", o.optString("url")))
+            "video" -> out.add(Part("video", "", o.optString("url")))
         }
     }
     return out
@@ -1830,7 +1842,8 @@ fun App() {
                             .joinToString("\n") { it.text }.trim()
                         val rImgs = parts.filter { it.type == "image" }.map { it.url }
                         val audios = parts.filter { it.type == "audio" }.map { it.url }
-                        if (texts.isNotEmpty() || (rImgs.isEmpty() && audios.isEmpty())) {
+                        val videos = parts.filter { it.type == "video" }.map { it.url }
+                        if (texts.isNotEmpty() || (rImgs.isEmpty() && audios.isEmpty() && videos.isEmpty())) {
                             pushMsg(dbNow.insert("bot", texts.ifEmpty { "（空白）" }))
                         }
                         if (rImgs.isNotEmpty()) {
@@ -1838,6 +1851,9 @@ fun App() {
                         }
                         for (au in audios) {
                             pushMsg(dbNow.insert("bot", "", null, audioUrl = au))
+                        }
+                        for (vd in videos) {
+                            pushMsg(dbNow.insert("bot", "", null, videoUrl = vd))
                         }
                         break
                     }
@@ -1988,7 +2004,7 @@ fun App() {
                             },
                             onQuote = {
                                 val src = m.text
-                                    .ifEmpty { if (m.audioUrl != null) "[语音]" else "[图片]" }
+                                    .ifEmpty { if (m.audioUrl != null) "[语音]" else if (m.videoUrl != null) "[视频]" else "[图片]" }
                                     .replace("\n", " ")
                                 quote = src.take(200)
                                 scope.launch {
@@ -2677,6 +2693,8 @@ fun Bubble(
             }
             val au = m.audioUrl
             if (!au.isNullOrBlank()) VoiceBar(au)
+            val vd = m.videoUrl
+            if (!vd.isNullOrBlank()) VideoBar(vd)
             val imgs = parseImages(m.imageUrl)
             if (imgs.isNotEmpty()) {
                 Column(
@@ -3423,6 +3441,60 @@ private fun ensureVoiceFile(ctx: Context, url: String): File {
 }
 
 @Composable
+fun VideoBar(url: String) {
+    var open by remember(url) { mutableStateOf(false) }
+    Box(
+        Modifier
+            .padding(top = 4.dp)
+            .width(190.dp)
+            .height(110.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF16202B))
+            .clickable { open = true },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("▶", color = Accent, fontSize = 24.sp)
+            Text("视频", color = FaintText, fontSize = 11.sp)
+        }
+    }
+    if (open) {
+        Dialog(onDismissRequest = { open = false }) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { c ->
+                        VideoView(c).apply {
+                            setVideoURI(Uri.parse(url))
+                            setOnPreparedListener { mp -> mp.isLooping = false; start() }
+                            setOnErrorListener { _, _, _ -> true }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                )
+                Text(
+                    "关闭",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x88000000))
+                        .clickable { open = false }
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+    }
+}
+
 fun VoiceBar(url: String) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()

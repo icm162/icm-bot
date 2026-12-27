@@ -2793,6 +2793,16 @@ private val UPDATE_HTTP: OkHttpClient by lazy {
         .build()
 }
 
+// 下载 apk 走这个：10MB 的包走镜像可能要几十秒，不能设总超时
+private val DOWNLOAD_HTTP: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+}
+
 // 只看这个版本号的 apk 在不在，不下东西
 private fun updateExists(url: String): Boolean = runCatching {
     val head = Request.Builder().url(url).head().build()
@@ -2825,7 +2835,7 @@ private suspend fun updateLatest(cur: Int): Pair<Int, String> = withContext(Disp
 private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Float) -> Unit) =
     withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url).get().build()
-        UPDATE_HTTP.newCall(req).execute().use { r ->
+        DOWNLOAD_HTTP.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
             val body = r.body ?: throw RuntimeException("空响应")
             val total = body.contentLength()
@@ -2852,6 +2862,21 @@ private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Fl
             }
         }
     }
+
+// 下载失败就换下一个镜像重来
+private suspend fun downloadApkAny(code: Int, preferred: String, dest: File, onProgress: suspend (Float) -> Unit) {
+    var lastErr: Exception? = null
+    for (m in listOf(preferred) + UPDATE_MIRRORS.filter { it != preferred }) {
+        try {
+            runCatching { if (dest.exists()) dest.delete() }
+            downloadApk(updateApkUrl(m, code), dest, onProgress)
+            return
+        } catch (e: Exception) {
+            lastErr = e
+        }
+    }
+    throw lastErr ?: RuntimeException("下载失败")
+}
 
 private fun installApk(ctx: Context, file: File) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
@@ -3731,7 +3756,7 @@ fun SettingsPanel(
                                 updDownloading = true
                                 val f = File(ctx.cacheDir, "update/icmbot-$latest.apk")
                                 runCatching { if (f.exists()) f.delete() }
-                                downloadApk(updateApkUrl(mirror, latest), f) { p -> updProgress = p }
+                                downloadApkAny(latest, mirror, f) { p -> updProgress = p }
                                 updDownloading = false
                                 updText = "下载完成，正在安装…"
                                 installApk(ctx, f)

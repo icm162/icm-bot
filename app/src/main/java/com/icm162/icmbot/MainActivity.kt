@@ -125,7 +125,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -134,6 +136,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -2152,7 +2155,10 @@ fun App() {
             if (toolOpen) {
                 var toolEdit by remember { mutableStateOf(false) }
                 val toolScroll = rememberScrollState()
-                val stepPx = with(LocalDensity.current) { 30.dp.toPx() }
+                // 一个菜单项连同间距的实际步长，拖动越过它就算换位
+                val stepPx = with(LocalDensity.current) { 34.dp.toPx() }
+                val dragId = remember { mutableStateOf<String?>(null) }
+                val dragX = remember { mutableFloatStateOf(0f) }
                 fun swapMenu(i: Int, j: Int) {
                     val a = menuList[i]
                     menuList[i] = menuList[j]
@@ -2173,79 +2179,117 @@ fun App() {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         menuList.forEach { m ->
-                            val dragMod = if (toolEdit) Modifier.pointerInput(m.id, toolEdit) {
-                                var acc = 0f
-                                detectDragGestures(
-                                    onDragStart = { acc = 0f },
-                                    onDragCancel = { acc = 0f },
-                                    onDragEnd = { acc = 0f },
-                                    onDrag = { ch, drag ->
-                                        ch.consume()
-                                        acc += drag.x
-                                        val i = menuList.indexOfFirst { it.id == m.id }
-                                        if (i >= 0) {
-                                            if (acc > stepPx && i < menuList.lastIndex) {
-                                                swapMenu(i, i + 1)
-                                                acc = 0f
-                                            } else if (acc < -stepPx && i > 0) {
-                                                swapMenu(i, i - 1)
-                                                acc = 0f
-                                            }
+                            val idx = menuList.indexOfFirst { it.id == m.id }
+                            key(m.id) {
+                                // 被挤开的项：先按旧位置的差值偏移，再滑回新位置
+                                val shift = remember { Animatable(0f) }
+                                var shownIdx by remember { mutableStateOf(idx) }
+                                LaunchedEffect(idx) {
+                                    if (shownIdx != idx) {
+                                        val delta = (shownIdx - idx) * stepPx
+                                        shownIdx = idx
+                                        if (dragId.value == m.id) {
+                                            shift.snapTo(0f)
+                                        } else {
+                                            shift.snapTo(delta)
+                                            shift.animateTo(
+                                                0f,
+                                                tween(170, easing = FastOutSlowInEasing)
+                                            )
                                         }
                                     }
-                                )
-                            } else Modifier
-                            Box(
-                                Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(
-                                        if (toolEdit) Color(0xFF223044)
-                                        else if (!menuSupported(m)) Color(0xFF202429)
-                                        else Color(0xFF1B2430)
-                                    )
-                                    .then(
-                                        if (toolEdit)
-                                            Modifier.border(
-                                                1.dp,
-                                                Accent.copy(alpha = 0.55f),
-                                                RoundedCornerShape(10.dp)
-                                            )
-                                        else Modifier
-                                    )
-                                    .then(dragMod)
-                                    .clickable(enabled = !toolEdit) {
-                                        if (!menuSupported(m)) {
-                                            Toast.makeText(ctx, "请升级最新App", Toast.LENGTH_SHORT).show()
-                                        } else when {
-                                            m.action == "pick_image" -> {
-                                                toolOpen = false
-                                                pickLauncher.launch(
-                                                    PickVisualMediaRequest(
-                                                        ActivityResultContracts.PickVisualMedia.ImageOnly
-                                                    )
-                                                )
-                                            }
-                                            m.action == "clipboard_xhs" -> {
-                                                val cm = ctx.getSystemService(ClipboardManager::class.java)
-                                                val txt = cm?.primaryClip?.getItemAt(0)
-                                                    ?.coerceToText(ctx)?.toString().orEmpty()
-                                                val link = xhsLinkOf(txt)
-                                                if (link == null) {
-                                                    Toast.makeText(ctx, "解析小红书链接失败", Toast.LENGTH_SHORT).show()
-                                                } else {
-                                                    toolOpen = false
-                                                    submitMsg("/xhs $link", emptyList(), false)
+                                }
+                                val isDragging = toolEdit && dragId.value == m.id
+                                val dragMod = if (toolEdit) Modifier.pointerInput(m.id, toolEdit) {
+                                    detectDragGestures(
+                                        onDragStart = {
+                                            dragId.value = m.id
+                                            dragX.floatValue = 0f
+                                        },
+                                        onDragCancel = {
+                                            dragId.value = null
+                                            dragX.floatValue = 0f
+                                        },
+                                        onDragEnd = {
+                                            dragId.value = null
+                                            dragX.floatValue = 0f
+                                        },
+                                        onDrag = { ch, drag ->
+                                            ch.consume()
+                                            dragX.floatValue += drag.x
+                                            val i = menuList.indexOfFirst { it.id == m.id }
+                                            if (i >= 0) {
+                                                if (dragX.floatValue > stepPx && i < menuList.lastIndex) {
+                                                    swapMenu(i, i + 1)
+                                                    dragX.floatValue -= stepPx
+                                                } else if (dragX.floatValue < -stepPx && i > 0) {
+                                                    swapMenu(i, i - 1)
+                                                    dragX.floatValue += stepPx
                                                 }
                                             }
-                                            m.send.isNotEmpty() -> {
-                                                toolOpen = false
-                                                submitMsg(m.send, emptyList(), false)
-                                            }
                                         }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) { ToolIcon(m, imageLoader, if (menuSupported(m)) Accent else Color(0xFF5A6572)) }
+                                    )
+                                } else Modifier
+                                Box(
+                                    Modifier
+                                        .zIndex(if (isDragging) 1f else 0f)
+                                        .graphicsLayer {
+                                            translationX =
+                                                if (isDragging) dragX.floatValue else shift.value
+                                            val sc = if (isDragging) 1.15f else 1f
+                                            scaleX = sc
+                                            scaleY = sc
+                                        }
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (toolEdit) Color(0xFF223044)
+                                            else if (!menuSupported(m)) Color(0xFF202429)
+                                            else Color(0xFF1B2430)
+                                        )
+                                        .then(
+                                            if (toolEdit)
+                                                Modifier.border(
+                                                    1.dp,
+                                                    Accent.copy(alpha = 0.55f),
+                                                    RoundedCornerShape(10.dp)
+                                                )
+                                            else Modifier
+                                        )
+                                        .then(dragMod)
+                                        .clickable(enabled = !toolEdit) {
+                                            if (!menuSupported(m)) {
+                                                Toast.makeText(ctx, "请升级最新App", Toast.LENGTH_SHORT).show()
+                                            } else when {
+                                                m.action == "pick_image" -> {
+                                                    toolOpen = false
+                                                    pickLauncher.launch(
+                                                        PickVisualMediaRequest(
+                                                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                                                        )
+                                                    )
+                                                }
+                                                m.action == "clipboard_xhs" -> {
+                                                    val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                                    val txt = cm?.primaryClip?.getItemAt(0)
+                                                        ?.coerceToText(ctx)?.toString().orEmpty()
+                                                    val link = xhsLinkOf(txt)
+                                                    if (link == null) {
+                                                        Toast.makeText(ctx, "解析小红书链接失败", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        toolOpen = false
+                                                        submitMsg("/xhs $link", emptyList(), false)
+                                                    }
+                                                }
+                                                m.send.isNotEmpty() -> {
+                                                    toolOpen = false
+                                                    submitMsg(m.send, emptyList(), false)
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) { ToolIcon(m, imageLoader, if (menuSupported(m)) Accent else Color(0xFF5A6572)) }
+                            }
                         }
                     }
                     Spacer(Modifier.width(4.dp))

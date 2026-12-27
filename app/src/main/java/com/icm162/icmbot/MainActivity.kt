@@ -2891,11 +2891,12 @@ private suspend fun LazyListState.animateToRealBottom() {
 
 // ---------- App 自更新：走镜像站，不经网关 ----------
 private const val UPDATE_REPO = "icm162/icm-bot"
+// 实测：gh-proxy 最快，ghfast 时常连不上，ghproxy.net 只有十几 KB/s，放最后
 private val UPDATE_MIRRORS = listOf(
-    "https://ghfast.top/https://github.com/$UPDATE_REPO/releases/download",
     "https://gh-proxy.com/https://github.com/$UPDATE_REPO/releases/download",
-    "https://ghproxy.net/https://github.com/$UPDATE_REPO/releases/download",
-    "https://github.com/$UPDATE_REPO/releases/download"
+    "https://ghfast.top/https://github.com/$UPDATE_REPO/releases/download",
+    "https://github.com/$UPDATE_REPO/releases/download",
+    "https://ghproxy.net/https://github.com/$UPDATE_REPO/releases/download"
 )
 
 private fun updateApkUrl(mirror: String, code: Int): String =
@@ -2962,11 +2963,17 @@ private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Fl
                 FileOutputStream(dest).use { out ->
                     val buf = ByteArray(64 * 1024)
                     var got = 0L
+                    val t0 = System.nanoTime()
                     while (true) {
                         val n = ins.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         got += n
+                        // 太慢就放弃这个镜像，换下一个
+                        val sec = (System.nanoTime() - t0) / 1_000_000_000.0
+                        if (total > 0 && sec > 6 && got / sec < 40 * 1024) {
+                            throw RuntimeException("镜像太慢，换一个")
+                        }
                         if (total > 0) {
                             val pct = ((got * 100) / total).toInt()
                             if (pct != lastPct) {

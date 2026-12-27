@@ -169,6 +169,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -3798,6 +3799,12 @@ fun SettingsPanel(
         var updText by remember { mutableStateOf("") }
         var updProgress by remember { mutableStateOf(0f) }
         var updDownloading by remember { mutableStateOf(false) }
+        // 检查/下载/安装期间不让屏幕熄掉
+        val updView = LocalView.current
+        DisposableEffect(updBusy) {
+            updView.keepScreenOn = updBusy
+            onDispose { updView.keepScreenOn = false }
+        }
         Row(
             Modifier
                 .fillMaxWidth()

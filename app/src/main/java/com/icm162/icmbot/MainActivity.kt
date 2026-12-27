@@ -2783,50 +2783,48 @@ private val UPDATE_MIRRORS = listOf(
 private fun updateApkUrl(mirror: String, code: Int): String =
     mirror.trimEnd('/') + "/v" + code + "/icmbot.apk"
 
+// 更新走的是公网镜像，不能用带证书钉扎的 HTTP，也不能带上 Token
+private val UPDATE_HTTP: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+}
+
 // 只看这个版本号的 apk 在不在，不下东西
 private fun updateExists(url: String): Boolean = runCatching {
     val head = Request.Builder().url(url).head().build()
-    val h = HTTP.newCall(head).execute().use { r -> r.isSuccessful to r.code }
+    val h = UPDATE_HTTP.newCall(head).execute().use { r -> r.isSuccessful to r.code }
     if (h.first) return@runCatching true
     if (h.second != 405 && h.second != 403) return@runCatching false
     // 镜像不支持 HEAD 就退一步，只要一个字节
     val get = Request.Builder().url(url).header("Range", "bytes=0-0").get().build()
-    HTTP.newCall(get).execute().use { r -> r.isSuccessful }
+    UPDATE_HTTP.newCall(get).execute().use { r -> r.isSuccessful }
 }.getOrDefault(false)
 
 // 从当前版本往上逐个探存在性，返回最大存在的版本号和能用的镜像
 private suspend fun updateLatest(cur: Int): Pair<Int, String> = withContext(Dispatchers.IO) {
-    var mirror = ""
-    var top = 0
+    // 每个镜像并发探 1..25，谁先有命中就用谁
     for (m in UPDATE_MIRRORS) {
-        var hit = false
-        for (d in 1..5) {
-            if (updateExists(updateApkUrl(m, cur + d))) {
-                hit = true
-                if (cur + d > top) top = cur + d
-            }
+        val found = coroutineScope {
+            (1..25).map { d ->
+                async(Dispatchers.IO) {
+                    val c = cur + d
+                    if (updateExists(updateApkUrl(m, c))) c else 0
+                }
+            }.awaitAll()
         }
-        if (hit) {
-            mirror = m
-            break
-        }
+        val top = found.maxOrNull() ?: 0
+        if (top > cur) return@withContext top to m
     }
-    if (mirror.isEmpty()) return@withContext 0 to ""
-    val found = coroutineScope {
-        (1..25).map { d ->
-            async {
-                val c = cur + d
-                if (updateExists(updateApkUrl(mirror, c))) c else 0
-            }
-        }.awaitAll()
-    }
-    ((found + top).maxOrNull() ?: 0) to mirror
+    0 to ""
 }
 
 private suspend fun downloadApk(url: String, dest: File, onProgress: suspend (Float) -> Unit) =
     withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url).get().build()
-        HTTP.newCall(req).execute().use { r ->
+        UPDATE_HTTP.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
             val body = r.body ?: throw RuntimeException("空响应")
             val total = body.contentLength()

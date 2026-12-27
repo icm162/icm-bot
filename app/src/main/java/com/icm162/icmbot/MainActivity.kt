@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
-import android.view.View
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -3588,61 +3587,33 @@ fun VideoBar(url: String) {
             onDispose { act?.requestedOrientation = origOri }
         }
         val chipColor = Color(0x88000000)
+        val togglePlay: () -> Unit = {
+            val v = vv
+            if (v != null) {
+                if (v.isPlaying) {
+                    v.pause()
+                    paused = true
+                } else {
+                    v.start()
+                    paused = false
+                }
+            }
+        }
         Dialog(
             onDismissRequest = { open = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
-            Box(
+            Column(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
             ) {
-                AndroidView(
-                    factory = { c ->
-                        object : VideoView(c) {
-                            override fun onMeasure(w: Int, h: Int) {
-                                super.onMeasure(w, h)
-                                setMeasuredDimension(View.MeasureSpec.getSize(w), View.MeasureSpec.getSize(h))
-                            }
-                        }.apply {
-                            setVideoURI(Uri.parse(url))
-                            setOnPreparedListener { mp ->
-                                mp.isLooping = true
-                                start()
-                            }
-                            setOnErrorListener { _, _, _ -> true }
-                            vv = this
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-                // 轻点切暂停/播放
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .clickable {
-                            val v = vv ?: return@clickable
-                            if (v.isPlaying) {
-                                v.pause()
-                                paused = true
-                            } else {
-                                v.start()
-                                paused = false
-                            }
-                        }
-                )
-                if (paused) {
-                    Text(
-                        "▶",
-                        color = Color(0xCCFFFFFF),
-                        fontSize = 46.sp,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                }
+                // 顶栏放在视频外面，避免被 SurfaceView 盖住
                 Row(
                     Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(12.dp),
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -3674,10 +3645,41 @@ fun VideoBar(url: String) {
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
+                // 视频区：按原比例缩放适配，不拉伸
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        factory = { c ->
+                            VideoView(c).apply {
+                                setVideoURI(Uri.parse(url))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                                    start()
+                                }
+                                setOnErrorListener { _, _, _ -> true }
+                                setOnClickListener { togglePlay() }
+                                vv = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (paused) {
+                        Text(
+                            "▶",
+                            color = Color(0xCCFFFFFF),
+                            fontSize = 46.sp
+                        )
+                    }
+                }
                 Column(
                     Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 26.dp),
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (tip.isNotEmpty()) {

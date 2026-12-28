@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -3599,10 +3600,116 @@ private fun saveVideoToGallery(
     }
 }
 
+// 视频第一帧当封面，取一次缓在 cacheDir 里
+private fun videoFrameThumb(ctx: Context, url: String): Bitmap? {
+    val cache = File(ctx.cacheDir, "vid_thumb_${Integer.toHexString(url.hashCode())}.jpg")
+    if (cache.exists() && cache.length() > 0) {
+        runCatching { BitmapFactory.decodeFile(cache.absolutePath) }.getOrNull()?.let { return it }
+    }
+    val bmp = runCatching {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(url, emptyMap<String, String>())
+            if (Build.VERSION.SDK_INT >= 27) {
+                r.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+            } else {
+                r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        } finally {
+            runCatching { r.release() }
+        }
+    }.getOrNull() ?: return null
+    runCatching {
+        FileOutputStream(cache).use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+    }
+    return bmp
+}
+
+@Composable
+private fun RoundIcon(onClick: () -> Unit, content: @Composable (Color) -> Unit) {
+    Box(
+        Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color(0x99141C26))
+            .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { content(Color.White) }
+}
+
+@Composable
+private fun CloseGlyph(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val lw = size.width * 0.12f
+        drawLine(
+            tint,
+            Offset(size.width * 0.22f, size.height * 0.22f),
+            Offset(size.width * 0.78f, size.height * 0.78f),
+            lw,
+            StrokeCap.Round
+        )
+        drawLine(
+            tint,
+            Offset(size.width * 0.78f, size.height * 0.22f),
+            Offset(size.width * 0.22f, size.height * 0.78f),
+            lw,
+            StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun DownloadGlyph(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val lw = size.width * 0.11f
+        drawLine(
+            tint,
+            Offset(size.width * 0.5f, size.height * 0.12f),
+            Offset(size.width * 0.5f, size.height * 0.60f),
+            lw,
+            StrokeCap.Round
+        )
+        val p = Path().apply {
+            moveTo(size.width * 0.28f, size.height * 0.42f)
+            lineTo(size.width * 0.5f, size.height * 0.66f)
+            lineTo(size.width * 0.72f, size.height * 0.42f)
+        }
+        drawPath(p, tint, style = Stroke(lw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawLine(
+            tint,
+            Offset(size.width * 0.18f, size.height * 0.86f),
+            Offset(size.width * 0.82f, size.height * 0.86f),
+            lw,
+            StrokeCap.Round
+        )
+    }
+}
+
+// 点一下要转到的方向：现在竖着就画横的，现在横着就画竖的
+@Composable
+private fun DeviceGlyph(tint: Color, landscape: Boolean) {
+    Canvas(Modifier.size(18.dp)) {
+        val w = if (landscape) size.width * 0.88f else size.width * 0.58f
+        val h = if (landscape) size.height * 0.58f else size.height * 0.88f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset((size.width - w) / 2, (size.height - h) / 2),
+            size = Size(w, h),
+            cornerRadius = CornerRadius(size.width * 0.12f),
+            style = Stroke(size.width * 0.11f)
+        )
+    }
+}
+
 @Composable
 fun VideoBar(url: String) {
     val ctx = LocalContext.current
     var open by remember(url) { mutableStateOf(false) }
+    var thumb by remember(url) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (thumb == null) thumb = withContext(Dispatchers.IO) { videoFrameThumb(ctx, url) }
+    }
     Box(
         Modifier
             .padding(top = 4.dp)
@@ -3613,9 +3720,43 @@ fun VideoBar(url: String) {
             .clickable { open = true },
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("▶", color = Accent, fontSize = 24.sp)
-            Text("视频", color = FaintText, fontSize = 11.sp)
+        val t = thumb
+        if (t != null) {
+            Image(
+                bitmap = t.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(listOf(Color(0x11000000), Color(0x55000000)))
+                    )
+            )
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("▶", color = Accent, fontSize = 24.sp)
+                Text("视频", color = FaintText, fontSize = 11.sp)
+            }
+        }
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(Color(0x77000000)),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.size(13.dp)) {
+                val p = Path().apply {
+                    moveTo(size.width * 0.16f, 0f)
+                    lineTo(size.width * 0.96f, size.height * 0.5f)
+                    lineTo(size.width * 0.16f, size.height)
+                    close()
+                }
+                drawPath(p, Color.White)
+            }
         }
     }
     if (open) {
@@ -3672,7 +3813,6 @@ fun VideoBar(url: String) {
             val topPad = if (actWi == null) 32.dp else with(LocalDensity.current) {
                 sysBarTopPx(actWi).toDp()
             }.coerceIn(0.dp, 60.dp)
-            val chipColor = Color(0x88000000)
             Box(
                 Modifier
                     .fillMaxSize()
@@ -3693,71 +3833,59 @@ fun VideoBar(url: String) {
                     Modifier
                         .align(Alignment.TopEnd)
                         .padding(top = topPad + 10.dp, end = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        when {
-                            saving && progress >= 0 -> "保存中 $progress%"
-                            saving -> "保存中…"
-                            else -> "保存"
-                        },
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(chipColor)
-                            .clickable {
-                                if (Build.VERSION.SDK_INT < 29 &&
-                                    ContextCompat.checkSelfPermission(
-                                        ctx,
-                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                    ) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                } else {
-                                    startSave()
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (land) "竖屏" else "横屏",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(chipColor)
-                            .clickable {
-                                if (land) {
-                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                } else {
-                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                                }
-                                land = !land
-                            }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "退出",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(chipColor)
-                            .clickable { open = false }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    RoundIcon(onClick = {
+                        if (saving) {
+                            tip = "正在保存…"
+                        } else if (Build.VERSION.SDK_INT < 29 &&
+                            ContextCompat.checkSelfPermission(
+                                ctx,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            startSave()
+                        }
+                    }) { tint ->
+                        if (saving && progress >= 0) {
+                            CircularProgressIndicator(
+                                progress = { progress / 100f },
+                                modifier = Modifier.size(22.dp),
+                                color = Accent,
+                                strokeWidth = 2.dp,
+                                trackColor = Color(0x33FFFFFF)
+                            )
+                        } else if (saving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = Accent,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            DownloadGlyph(tint)
+                        }
+                    }
+                    RoundIcon(onClick = {
+                        if (land) {
+                            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        } else {
+                            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        }
+                        land = !land
+                    }) { tint -> DeviceGlyph(tint, landscape = !land) }
+                    RoundIcon(onClick = { open = false }) { tint -> CloseGlyph(tint) }
                 }
                 if (tip.isNotEmpty()) {
                     Text(
                         tip,
-                        color = Color(0xFF8FA3B8),
+                        color = Color(0xFFB9C6D4),
                         fontSize = 11.sp,
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = topPad + 18.dp)
+                            .align(Alignment.TopStart)
+                            .padding(start = 14.dp, top = topPad + 22.dp)
                     )
                 }
             }

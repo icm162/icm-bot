@@ -16,13 +16,17 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.layout.ContentScale
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -3532,14 +3536,31 @@ private fun findAct(c: Context?): Activity? = when (c) {
 }
 
 // 存视频到相册，成功返回 null，失败返回原因
-private fun saveVideoToGallery(ctx: Context, url: String): String? {
+private fun saveVideoToGallery(
+    ctx: Context,
+    url: String,
+    onProgress: (Int) -> Unit = {}
+): String? {
     val tmp = File(ctx.cacheDir, "icmbot_vid_${System.currentTimeMillis()}.mp4")
     return try {
         val req = Request.Builder().url(url).get().build()
         DOWNLOAD_HTTP.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
             val body = r.body ?: throw RuntimeException("空响应")
-            tmp.outputStream().use { out -> body.byteStream().copyTo(out) }
+            val total = body.contentLength()
+            var done = 0L
+            val buf = ByteArray(1 shl 16)
+            body.byteStream().use { input ->
+                tmp.outputStream().use { out ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (total > 0) onProgress(((done * 100) / total).toInt().coerceIn(0, 100))
+                    }
+                }
+            }
         }
         val name = "icmbot_${System.currentTimeMillis()}.mp4"
         if (Build.VERSION.SDK_INT >= 29) {
@@ -3601,18 +3622,21 @@ fun VideoBar(url: String) {
         val act = remember { findAct(ctx) }
         val origOri = remember { act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
         var land by remember { mutableStateOf(false) }
-        var paused by remember { mutableStateOf(false) }
         var saving by remember { mutableStateOf(false) }
+        var progress by remember { mutableStateOf(-1) }
         var tip by remember { mutableStateOf("") }
-        var vv by remember { mutableStateOf<VideoView?>(null) }
         val scope = rememberCoroutineScope()
         val startSave: () -> Unit = {
             if (!saving) {
                 saving = true
+                progress = 0
                 tip = ""
                 scope.launch {
-                    val err = withContext(Dispatchers.IO) { saveVideoToGallery(ctx, url) }
+                    val err = withContext(Dispatchers.IO) {
+                        saveVideoToGallery(ctx, url) { p -> progress = p }
+                    }
                     saving = false
+                    progress = -1
                     tip = if (err == null) "已保存到相册" else "保存失败：$err"
                 }
             }
@@ -3620,39 +3644,22 @@ fun VideoBar(url: String) {
         val permLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { granted -> if (granted) startSave() }
-        DisposableEffect(Unit) {
-            onDispose { act?.requestedOrientation = origOri }
-        }
-        val chipColor = Color(0x88000000)
-        var bars by remember { mutableStateOf(true) }
-        var barTick by remember { mutableStateOf(0) }
-        val barsAlpha by animateFloatAsState(
-            if (bars) 1f else 0f,
-            tween(200),
-            label = "vidBars"
-        )
-        val togglePlay: () -> Unit = {
-            val v = vv
-            if (v != null) {
-                if (v.isPlaying) {
-                    v.pause()
-                    paused = true
-                } else {
-                    v.start()
-                    paused = false
-                }
+        // ExoPlayer 顶替 VideoView：边下边播、能拖进度条、缓冲自己转圈
+        val player = remember(url) {
+            ExoPlayer.Builder(ctx).build().apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = true
             }
         }
-        val showBars = {
-            bars = true
-            barTick++
-        }
-        // 3 秒没人动就把顶栏和保存栏渐出
-        LaunchedEffect(bars, barTick) {
-            if (bars) {
-                delay(3000)
-                bars = false
+        DisposableEffect(url) {
+            onDispose {
+                runCatching { player.release() }
+                act?.requestedOrientation = origOri
             }
+        }
+        LaunchedEffect(url) {
+            player.setMediaItem(MediaItem.fromUri(url))
+            player.prepare()
         }
         Dialog(
             onDismissRequest = { open = false },
@@ -3661,15 +3668,11 @@ fun VideoBar(url: String) {
                 decorFitsSystemWindows = false
             )
         ) {
-            // 弹窗贴到屏幕边，系统栏的留白自己加；弹窗里 Compose 的 insets 读出来是 0，
-            // 所以直接读 Activity 窗口的 rootWindowInsets，把按钮抬到导航栏上面
             val actWi = act?.window?.decorView?.rootWindowInsets
             val topPad = if (actWi == null) 32.dp else with(LocalDensity.current) {
                 sysBarTopPx(actWi).toDp()
             }.coerceIn(0.dp, 60.dp)
-            val bottomPad = if (actWi == null) 56.dp else with(LocalDensity.current) {
-                sysBarBottomPx(actWi).toDp()
-            }.coerceIn(0.dp, 64.dp) + 76.dp
+            val chipColor = Color(0x88000000)
             Box(
                 Modifier
                     .fillMaxSize()
@@ -3677,48 +3680,47 @@ fun VideoBar(url: String) {
             ) {
                 AndroidView(
                     factory = { c ->
-                        VideoView(c).apply {
-                            setVideoURI(Uri.parse(url))
-                            setOnPreparedListener { mp ->
-                                mp.isLooping = true
-                                mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                                start()
-                            }
-                            setOnErrorListener { _, _, _ -> true }
-                            vv = this
+                        PlayerView(c).apply {
+                            useController = true
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            this.player = player
                         }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
-                // 单击切顶栏/保存栏，双击切暂停/播放
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onTap = {
-                                    bars = !bars
-                                    barTick++
-                                },
-                                onDoubleTap = { togglePlay() }
-                            )
-                        }
-                )
-                if (paused) {
-                    Text(
-                        "▶",
-                        color = Color(0xCCFFFFFF),
-                        fontSize = 46.sp,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                }
                 Row(
                     Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = topPad + 10.dp, end = 12.dp)
-                        .graphicsLayer { alpha = barsAlpha },
+                        .padding(top = topPad + 10.dp, end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text(
+                        when {
+                            saving && progress >= 0 -> "保存中 $progress%"
+                            saving -> "保存中…"
+                            else -> "保存"
+                        },
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(chipColor)
+                            .clickable {
+                                if (Build.VERSION.SDK_INT < 29 &&
+                                    ContextCompat.checkSelfPermission(
+                                        ctx,
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                } else {
+                                    startSave()
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         if (land) "竖屏" else "横屏",
                         color = Color.White,
@@ -3727,17 +3729,12 @@ fun VideoBar(url: String) {
                             .clip(RoundedCornerShape(10.dp))
                             .background(chipColor)
                             .clickable {
-                                if (!bars) {
-                                    showBars()
+                                if (land) {
+                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                 } else {
-                                    if (land) {
-                                        act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                    } else {
-                                        act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                                    }
-                                    land = !land
-                                    barTick++
+                                    act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                                 }
+                                land = !land
                             }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
@@ -3749,57 +3746,19 @@ fun VideoBar(url: String) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(chipColor)
-                            .clickable {
-                                if (!bars) {
-                                    showBars()
-                                } else {
-                                    open = false
-                                }
-                            }
+                            .clickable { open = false }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
-                Column(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = bottomPad)
-                        .graphicsLayer { alpha = barsAlpha },
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (tip.isNotEmpty()) {
-                        Text(tip, color = Color(0xFF8FA3B8), fontSize = 11.sp)
-                        Spacer(Modifier.height(4.dp))
-                    }
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(Color(0xCC1B2430))
-                            .clickable {
-                                if (!bars) {
-                                    showBars()
-                                } else if (Build.VERSION.SDK_INT < 29 &&
-                                    ContextCompat.checkSelfPermission(
-                                        ctx,
-                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                    ) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    permLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                } else {
-                                    startSave()
-                                    barTick++
-                                }
-                            }
-                            .padding(horizontal = 18.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FloppyIcon(Accent)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (saving) "保存中…" else "保存",
-                            color = TextColor,
-                            fontSize = 14.sp
-                        )
-                    }
+                if (tip.isNotEmpty()) {
+                    Text(
+                        tip,
+                        color = Color(0xFF8FA3B8),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = topPad + 18.dp)
+                    )
                 }
             }
         }

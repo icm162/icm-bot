@@ -3832,7 +3832,7 @@ fun VideoBar(url: String) {
                 Row(
                     Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = topPad + 10.dp, end = 12.dp),
+                        .padding(top = (topPad - 50.dp).coerceAtLeast(0.dp), end = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -3885,7 +3885,7 @@ fun VideoBar(url: String) {
                         fontSize = 11.sp,
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(start = 14.dp, top = topPad + 22.dp)
+                            .padding(start = 14.dp, top = (topPad - 38.dp).coerceAtLeast(10.dp))
                     )
                 }
             }

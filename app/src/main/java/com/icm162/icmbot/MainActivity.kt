@@ -661,7 +661,9 @@ data class Msg(
     val ts: Long = 0,
     val audioUrl: String? = null,
     val failed: String? = null,
-    val videoUrl: String? = null
+    val videoUrl: String? = null,
+    val quoteImgs: String? = null,
+    val quoteVideo: String? = null
 )
 
 private fun parseImages(raw: String?): List<String> {
@@ -691,7 +693,7 @@ private fun dbNameOf(model: String): String =
     if (model == DEF_MODEL) DB_NAME else "chat_$model.db"
 
 internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
-    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 4) {
+    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 5) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE msg(" +
@@ -703,7 +705,9 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                     "ts INTEGER NOT NULL DEFAULT 0," +
                     "audio_url TEXT," +
                     "video_url TEXT," +
-                    "failed TEXT)"
+                    "failed TEXT," +
+                    "quote_img TEXT," +
+                    "quote_video TEXT)"
             )
             db.execSQL("CREATE INDEX idx_msg_ts ON msg(id)")
         }
@@ -712,6 +716,11 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             if (old < 2) db.execSQL("ALTER TABLE msg ADD COLUMN audio_url TEXT")
             if (old < 3) db.execSQL("ALTER TABLE msg ADD COLUMN failed TEXT")
             if (old < 4) db.execSQL("ALTER TABLE msg ADD COLUMN video_url TEXT")
+            if (old < 5) {
+                // 引用带过来的图片/视频，发请求时一起给网关
+                db.execSQL("ALTER TABLE msg ADD COLUMN quote_img TEXT")
+                db.execSQL("ALTER TABLE msg ADD COLUMN quote_video TEXT")
+            }
         }
     }
 
@@ -730,6 +739,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             val iAudio = it.getColumnIndex("audio_url")
             val iFail = it.getColumnIndex("failed")
             val iVideo = it.getColumnIndex("video_url")
+            val iQImg = it.getColumnIndex("quote_img")
+            val iQVid = it.getColumnIndex("quote_video")
             fun str(i: Int): String? = if (i >= 0 && !it.isNull(i)) it.getString(i) else null
             while (it.moveToNext()) {
                 out.add(
@@ -742,7 +753,9 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                         ts = if (iTs >= 0) it.getLong(iTs) else 0,
                         audioUrl = str(iAudio),
                         failed = str(iFail),
-                        videoUrl = str(iVideo)
+                        videoUrl = str(iVideo),
+                        quoteImgs = str(iQImg),
+                        quoteVideo = str(iQVid)
                     )
                 )
             }
@@ -756,7 +769,9 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         imageUrl: String? = null,
         starred: Boolean = false,
         audioUrl: String? = null,
-        videoUrl: String? = null
+        videoUrl: String? = null,
+        quoteImgs: String? = null,
+        quoteVideo: String? = null
     ): Msg {
         val ts = System.currentTimeMillis()
         val v = ContentValues().apply {
@@ -767,9 +782,14 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             put("ts", ts)
             put("audio_url", audioUrl)
             put("video_url", videoUrl)
+            put("quote_img", quoteImgs)
+            put("quote_video", quoteVideo)
         }
         val id = w.insert("msg", null, v)
-        return Msg(role, text, imageUrl, starred, id, ts, audioUrl, videoUrl = videoUrl)
+        return Msg(
+            role, text, imageUrl, starred, id, ts, audioUrl,
+            videoUrl = videoUrl, quoteImgs = quoteImgs, quoteVideo = quoteVideo
+        )
     }
 
     fun setStar(id: Long, starred: Boolean) {
@@ -1138,13 +1158,22 @@ private suspend fun apiChatStart(
     token: String,
     text: String,
     images: List<String> = emptyList(),
-    model: String = "deepseek"
+    model: String = "deepseek",
+    quoteImgs: List<String> = emptyList(),
+    quoteVideo: String? = null
 ): String = withContext(Dispatchers.IO) {
     val jb = JSONObject().put("text", text).put("mode", "async").put("model", model)
     if (images.isNotEmpty()) {
         val arr = JSONArray()
         images.forEach { arr.put(JSONObject().put("data", it)) }
         jb.put("images", arr)
+    }
+    // 引用的是带图/视频的消息时，把那几条媒体地址也报给网关，它翻回本地文件喂给模型看
+    if (quoteImgs.isNotEmpty() || !quoteVideo.isNullOrBlank()) {
+        val qo = JSONObject()
+        if (quoteImgs.isNotEmpty()) qo.put("images", JSONArray(quoteImgs))
+        if (!quoteVideo.isNullOrBlank()) qo.put("video", quoteVideo)
+        jb.put("quote", qo)
     }
     val body = jb.toString()
         .toRequestBody("application/json".toMediaType())
@@ -1507,6 +1536,8 @@ fun App() {
     var flashId by remember { mutableStateOf<Long?>(null) }
     var input by remember { mutableStateOf(getDraft(ctx, model)) }
     var quote by remember { mutableStateOf<String?>(null) }
+    var quoteImgs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var quoteVideo by remember { mutableStateOf<String?>(null) }
     val pending = remember { mutableStateListOf<PendingJob>() }
     var nextJobKey by remember { mutableStateOf(1) }
     var showSettings by remember { mutableStateOf(token.isEmpty() || getFp(ctx).isEmpty()) }
@@ -1604,6 +1635,8 @@ fun App() {
         selectingId = null
         flashId = null
         quote = null
+        quoteImgs = emptyList()
+        quoteVideo = null
         input = getDraft(ctx, model)
         shownModel = model
         // 切回来就回到上次停的消息，找不到那条（换了窗口）才回底部
@@ -1804,6 +1837,8 @@ fun App() {
     fun startSend(dbNow: ChatDb, sendModel: String, userMsg: Msg) {
         val t = userMsg.text
         val imgs = parseImages(userMsg.imageUrl)
+        val qImgs = parseImages(userMsg.quoteImgs)
+        val qVid = userMsg.quoteVideo
         val key = nextJobKey++
         pending.add(PendingJob(key, Progress("已投递", 0, 0), sendModel, userMsg.id))
         val pushMsg: (Msg) -> Unit = { m ->
@@ -1824,6 +1859,13 @@ fun App() {
             try {
                 val b64s = if (imgs.isEmpty()) emptyList() else withContext(Dispatchers.IO) {
                     imgs.mapNotNull { imageToBase64(it) }
+                }
+                // 被引用消息里的图：服务器上的直接报地址，本机存的转成 base64 带上
+                val qB64s = if (qImgs.isEmpty()) emptyList() else withContext(Dispatchers.IO) {
+                    qImgs.mapNotNull { u ->
+                        if (u.startsWith("http://") || u.startsWith("https://")) u
+                        else imageToBase64(u)
+                    }
                 }
                 val setStage: (String) -> Unit = { st ->
                     val i = pending.indexOfFirst { it.key == key }
@@ -1848,7 +1890,7 @@ fun App() {
                         }
                     }
                 }
-                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel) }
+                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
                 var resubmit = 0
                 var waitMs = 1200L
                 while (true) {
@@ -1867,7 +1909,7 @@ fun App() {
                             val raw = e.message ?: ""
                             if (raw.contains("HTTP 404") && resubmit < 2) {
                                 resubmit++
-                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel) }
+                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
                             } else if (!netRetryable(e) || retryN >= NET_RETRY_MAX) {
                                 throw e
                             } else {
@@ -2051,6 +2093,8 @@ fun App() {
                                     .ifEmpty { if (m.audioUrl != null) "[语音]" else if (m.videoUrl != null) "[视频]" else "[图片]" }
                                     .replace("\n", " ")
                                 quote = src.take(200)
+                                quoteImgs = parseImages(m.imageUrl)
+                                quoteVideo = m.videoUrl
                                 scope.launch {
                                     delay(80)
                                     runCatching { inputFocus.requestFocus() }
@@ -2164,7 +2208,7 @@ fun App() {
                     modifier = Modifier.weight(1f)
                 )
                 TextButton(
-                    onClick = { quote = null },
+                    onClick = { quote = null; quoteImgs = emptyList(); quoteVideo = null },
                     contentPadding = PaddingValues(0.dp),
                     modifier = Modifier.size(30.dp)
                 ) {
@@ -2187,7 +2231,12 @@ fun App() {
                 setDraft(ctx, model, "")
                 pendingImgs.clear()
             }
+            val usedQuote = raw.isNotEmpty() && quote != null
+            val qImgs = encodeImages(quoteImgs)
+            val qVid = quoteVideo
             quote = null
+            quoteImgs = emptyList()
+            quoteVideo = null
             val sendModel = model
             val dbNow = db
             if (hasNewer) {
@@ -2196,7 +2245,11 @@ fun App() {
                 hasMore = msgs.size >= PAGE_SIZE
                 hasNewer = false
             }
-            val userMsg = dbNow.insert("user", t, encodeImages(localImgs))
+            val userMsg = dbNow.insert(
+                "user", t, encodeImages(localImgs),
+                quoteImgs = if (usedQuote) qImgs else null,
+                quoteVideo = if (usedQuote) qVid else null
+            )
             val wasBottom = atBottom
             msgs = msgs + userMsg
             if (!wasBottom) unreadCount += 1

@@ -3600,16 +3600,30 @@ private fun saveVideoToGallery(
     }
 }
 
-// 视频第一帧当封面，取一次缓在 cacheDir 里
-private fun videoFrameThumb(ctx: Context, url: String): Bitmap? {
-    val cache = File(ctx.cacheDir, "vid_thumb_${Integer.toHexString(url.hashCode())}.jpg")
+// 视频第一帧当封面，取一次缓在 cacheDir 里；顺手把视频真实宽高比带出来
+private val vidRatioCache = HashMap<String, Float>()
+
+private fun videoFrameThumb(ctx: Context, url: String): Pair<Bitmap?, Float?> {
+    val key = Integer.toHexString(url.hashCode())
+    val cache = File(ctx.cacheDir, "vid_thumb_$key.jpg")
+    val ratioFile = File(ctx.cacheDir, "vid_thumb_$key.ratio")
+    var ratio: Float? = vidRatioCache[url]
+        ?: runCatching { ratioFile.readText().trim().toFloat() }.getOrNull()
+    ratio?.let { vidRatioCache[url] = it }
     if (cache.exists() && cache.length() > 0) {
-        runCatching { BitmapFactory.decodeFile(cache.absolutePath) }.getOrNull()?.let { return it }
+        val bmp = runCatching { BitmapFactory.decodeFile(cache.absolutePath) }.getOrNull()
+        if (bmp != null && ratio != null) return bmp to ratio
     }
     val bmp = runCatching {
         val r = MediaMetadataRetriever()
         try {
             r.setDataSource(url, emptyMap<String, String>())
+            val vw = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toFloatOrNull()
+            val vh = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toFloatOrNull()
+            val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (vw != null && vh != null && vw > 0f && vh > 0f) {
+                ratio = if (rot == 90 || rot == 270) vh / vw else vw / vh
+            }
             if (Build.VERSION.SDK_INT >= 27) {
                 r.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
             } else {
@@ -3618,11 +3632,16 @@ private fun videoFrameThumb(ctx: Context, url: String): Bitmap? {
         } finally {
             runCatching { r.release() }
         }
-    }.getOrNull() ?: return null
+    }.getOrNull()
+    ratio?.let {
+        vidRatioCache[url] = it
+        runCatching { ratioFile.writeText(it.toString()) }
+    }
+    if (bmp == null) return null to ratio
     runCatching {
         FileOutputStream(cache).use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
     }
-    return bmp
+    return bmp to ratio
 }
 
 @Composable
@@ -3707,14 +3726,30 @@ fun VideoBar(url: String) {
     val ctx = LocalContext.current
     var open by remember(url) { mutableStateOf(false) }
     var thumb by remember(url) { mutableStateOf<Bitmap?>(null) }
+    var ratio by remember(url) { mutableStateOf<Float?>(vidRatioCache[url]) }
     LaunchedEffect(url) {
-        if (thumb == null) thumb = withContext(Dispatchers.IO) { videoFrameThumb(ctx, url) }
+        if (thumb == null || ratio == null) {
+            val (b, r) = withContext(Dispatchers.IO) { videoFrameThumb(ctx, url) }
+            if (b != null) thumb = b
+            if (r != null) ratio = r
+        }
+    }
+    // 跟着视频真实比例走，只卡最大高度（和图片一样 170dp），宽度用气泡的 290dp 兜底
+    val r0 = ratio
+    val vidW: Dp
+    val vidH: Dp
+    if (r0 != null && r0 > 0f) {
+        vidW = (170.dp * r0).coerceAtMost(290.dp)
+        vidH = vidW / r0
+    } else {
+        vidW = 230.dp
+        vidH = 170.dp
     }
     Box(
         Modifier
             .padding(top = 4.dp)
-            .width(190.dp)
-            .height(110.dp)
+            .width(vidW)
+            .height(vidH)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xFF16202B))
             .clickable { open = true },

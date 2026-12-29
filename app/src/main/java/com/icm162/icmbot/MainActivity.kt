@@ -1699,6 +1699,16 @@ private fun modelOptionMatches(opt: ModelOption, providerId: String): Boolean =
     opt.providerId == providerId ||
         (opt.model.isNotEmpty() && opt.providerId + "/" + opt.model == providerId)
 
+private fun modelGroupOf(providerId: String): String {
+    val pid = providerId.trim()
+    val head = pid.substringBefore('/').trim()
+    return when {
+        head.isNotEmpty() -> head
+        pid.isNotEmpty() -> pid
+        else -> "其他"
+    }
+}
+
 private suspend fun apiPersonaDelete(
     base: String,
     device: String,
@@ -6282,6 +6292,10 @@ private fun ProfilePanel(
                 }
                 if (!modelLoading && modelError.isEmpty()) {
                     val curProvider = selectedProvider.ifEmpty { defaultProviderOf(persona) }
+                    val groups = modelList
+                        .groupBy { modelGroupOf(it.providerId) }
+                        .toSortedMap(compareBy<String> { it.lowercase() }.thenBy { it })
+                        .mapValues { (_, v) -> v.sortedWith(compareBy({ it.providerId }, { it.model })) }
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -6289,83 +6303,92 @@ private fun ProfilePanel(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        modelList.forEach { opt ->
-                            val on = modelOptionMatches(opt, curProvider)
-                            val baseMod = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    when {
-                                        on -> Color(0xFF20364B)
-                                        opt.enabled -> Color(0xFF111A24)
-                                        else -> Color(0xFF141B23)
-                                    }
-                                )
-                                .border(
-                                    1.dp,
-                                    when {
-                                        on -> Accent
-                                        opt.enabled -> Color(0xFF233240)
-                                        else -> Color(0xFF1D2833)
-                                    },
-                                    RoundedCornerShape(12.dp)
-                                )
-                            val rowMod = if (opt.enabled) {
-                                baseMod.clickable {
-                                    setPersonaProvider(ctx, persona, opt.providerId, opt.label)
-                                    selectedProvider = opt.providerId
-                                    selectedLabel = opt.label
-                                    modelOpen = false
-                                }
-                            } else baseMod
-                            Row(
-                                rowMod.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        opt.label,
-                                        color = when {
-                                            !opt.enabled -> FaintText.copy(alpha = 0.6f)
-                                            on -> Accent
-                                            else -> TextColor
-                                        },
-                                        fontSize = 14.sp,
-                                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                        groups.forEach { (group, opts) ->
+                            Text(
+                                group,
+                                color = FaintText.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                            )
+                            opts.forEach { opt ->
+                                val on = modelOptionMatches(opt, curProvider)
+                                val baseMod = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        when {
+                                            on -> Color(0xFF20364B)
+                                            opt.enabled -> Color(0xFF111A24)
+                                            else -> Color(0xFF141B23)
+                                        }
                                     )
-                                    val sub = listOf(opt.providerId, opt.model)
-                                        .filter { it.isNotEmpty() }
-                                        .distinct()
-                                        .joinToString(" / ")
-                                    if (sub.isNotEmpty() && sub != opt.label) {
-                                        Spacer(Modifier.height(2.dp))
+                                    .border(
+                                        1.dp,
+                                        when {
+                                            on -> Accent
+                                            opt.enabled -> Color(0xFF233240)
+                                            else -> Color(0xFF1D2833)
+                                        },
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                val rowMod = if (opt.enabled) {
+                                    baseMod.clickable {
+                                        setPersonaProvider(ctx, persona, opt.providerId, opt.label)
+                                        selectedProvider = opt.providerId
+                                        selectedLabel = opt.label
+                                        modelOpen = false
+                                    }
+                                } else baseMod
+                                Row(
+                                    rowMod.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
                                         Text(
-                                            sub,
-                                            color = FaintText.copy(alpha = if (opt.enabled) 1f else 0.6f),
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
+                                            opt.label,
+                                            color = when {
+                                                !opt.enabled -> FaintText.copy(alpha = 0.6f)
+                                                on -> Accent
+                                                else -> TextColor
+                                            },
+                                            fontSize = 14.sp,
+                                            fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        val sub = listOf(opt.providerId, opt.model)
+                                            .filter { it.isNotEmpty() }
+                                            .distinct()
+                                            .joinToString(" / ")
+                                        if (sub.isNotEmpty() && sub != opt.label) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                sub,
+                                                color = FaintText.copy(alpha = if (opt.enabled) 1f else 0.6f),
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                }
-                                if (!opt.enabled) {
-                                    Text(
-                                        "未启用",
-                                        color = FaintText.copy(alpha = 0.7f),
-                                        fontSize = 11.sp,
-                                        modifier = Modifier.padding(start = 8.dp)
-                                    )
-                                }
-                                if (on) {
-                                    Text(
-                                        "✓",
-                                        color = Accent,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(start = 8.dp)
-                                    )
+                                    if (!opt.enabled) {
+                                        Text(
+                                            "未启用",
+                                            color = FaintText.copy(alpha = 0.7f),
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(start = 8.dp)
+                                        )
+                                    }
+                                    if (on) {
+                                        Text(
+                                            "✓",
+                                            color = Accent,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(start = 8.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

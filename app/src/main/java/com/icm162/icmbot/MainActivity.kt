@@ -184,6 +184,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
@@ -675,7 +676,9 @@ data class Msg(
     val videoUrl: String? = null,
     val quoteImgs: String? = null,
     val quoteVideo: String? = null,
-    val cancelled: Boolean = false
+    val cancelled: Boolean = false,
+    val thinking: String? = null,
+    val hasThinking: Boolean = false
 )
 
 private fun parseImages(raw: String?): List<String> {
@@ -705,7 +708,7 @@ private fun dbNameOf(model: String): String =
     if (model == DEF_MODEL) DB_NAME else "chat_$model.db"
 
 internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
-    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 6) {
+    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 7) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE msg(" +
@@ -720,9 +723,11 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                     "failed TEXT," +
                     "quote_img TEXT," +
                     "quote_video TEXT," +
-                    "cancelled INTEGER NOT NULL DEFAULT 0)"
+                    "cancelled INTEGER NOT NULL DEFAULT 0," +
+                    "has_thinking INTEGER NOT NULL DEFAULT 0)"
             )
             db.execSQL("CREATE INDEX idx_msg_ts ON msg(id)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS think(msg_id INTEGER PRIMARY KEY, text TEXT NOT NULL, ts INTEGER NOT NULL)")
         }
 
         override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
@@ -735,6 +740,10 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                 db.execSQL("ALTER TABLE msg ADD COLUMN quote_video TEXT")
             }
             if (old < 6) db.execSQL("ALTER TABLE msg ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
+            if (old < 7) {
+                db.execSQL("ALTER TABLE msg ADD COLUMN has_thinking INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE IF NOT EXISTS think(msg_id INTEGER PRIMARY KEY, text TEXT NOT NULL, ts INTEGER NOT NULL)")
+            }
         }
     }
 
@@ -756,6 +765,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             val iQImg = it.getColumnIndex("quote_img")
             val iQVid = it.getColumnIndex("quote_video")
             val iCancel = it.getColumnIndex("cancelled")
+            val iHasThink = it.getColumnIndex("has_thinking")
             fun str(i: Int): String? = if (i >= 0 && !it.isNull(i)) it.getString(i) else null
             while (it.moveToNext()) {
                 out.add(
@@ -771,12 +781,19 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                         videoUrl = str(iVideo),
                         quoteImgs = str(iQImg),
                         quoteVideo = str(iQVid),
-                        cancelled = iCancel >= 0 && it.getInt(iCancel) == 1
+                        cancelled = iCancel >= 0 && it.getInt(iCancel) == 1,
+                        hasThinking = iHasThink >= 0 && it.getInt(iHasThink) == 1
                     )
                 )
             }
         }
-        return out
+        return out.map { it.copy(thinking = thinkingOf(it.id)) }
+    }
+
+    fun thinkingOf(id: Long): String? {
+        w.rawQuery("SELECT text FROM think WHERE msg_id = ?", arrayOf(id.toString())).use {
+            return if (it.moveToFirst()) it.getString(0) else null
+        }
     }
 
     fun insert(
@@ -788,9 +805,11 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         videoUrl: String? = null,
         quoteImgs: String? = null,
         quoteVideo: String? = null,
-        cancelled: Boolean = false
+        cancelled: Boolean = false,
+        thinking: String? = null
     ): Msg {
         val ts = System.currentTimeMillis()
+        val th = thinking?.takeIf { it.isNotBlank() }
         val v = ContentValues().apply {
             put("role", role)
             put("text", text)
@@ -802,13 +821,44 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             put("quote_img", quoteImgs)
             put("quote_video", quoteVideo)
             put("cancelled", if (cancelled) 1 else 0)
+            put("has_thinking", if (th != null) 1 else 0)
         }
         val id = w.insert("msg", null, v)
+        if (th != null) {
+            w.execSQL(
+                "INSERT OR REPLACE INTO think(msg_id, text, ts) VALUES (?,?,?)",
+                arrayOf(id, th, ts)
+            )
+        }
         return Msg(
-            role, text, imageUrl, starred, id, ts, audioUrl,
-            videoUrl = videoUrl, quoteImgs = quoteImgs, quoteVideo = quoteVideo,
-            cancelled = cancelled
+            role = role,
+            text = text,
+            imageUrl = imageUrl,
+            starred = starred,
+            id = id,
+            ts = ts,
+            audioUrl = audioUrl,
+            videoUrl = videoUrl,
+            quoteImgs = quoteImgs,
+            quoteVideo = quoteVideo,
+            cancelled = cancelled,
+            thinking = th,
+            hasThinking = th != null
         )
+    }
+
+    fun thinkBytes(): Long {
+        w.rawQuery("SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM think", null).use {
+            return if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L
+        }
+    }
+
+    fun clearThinking(beforeTs: Long?) {
+        if (beforeTs == null) {
+            w.delete("think", null, null)
+        } else {
+            w.delete("think", "ts < ?", arrayOf(beforeTs.toString()))
+        }
     }
 
     fun setStar(id: Long, starred: Boolean) {
@@ -1026,7 +1076,7 @@ private fun fmtBytes(n: Long): String = when {
 
 data class Part(val type: String, val text: String, val url: String)
 
-data class Progress(val stage: String = "", val elapsed: Int = 0, val idle: Int = 0)
+data class Progress(val stage: String = "", val elapsed: Int = 0, val idle: Int = 0, val thinking: String = "")
 
 data class PendingJob(
     val key: Int,
@@ -1829,6 +1879,7 @@ fun App() {
     var pendingRestore by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var selectingId by remember { mutableStateOf<Long?>(null) }
     var clearSelTick by remember { mutableStateOf(0) }
+    var thinkRev by remember { mutableStateOf(0) }
     var fontSize by remember { mutableStateOf(getFontSize(ctx)) }
     val pendingImgs = remember { mutableStateListOf<String>() }
     // 圈＋菜单：只在本地没缓存时补一份兜底的，之后要更新得手动点刷新
@@ -2047,6 +2098,15 @@ fun App() {
         initialScrollDone = true
     }
 
+    // 设置里清了思考数据：把当前内存里每条消息的思考文本重新查一遍
+    LaunchedEffect(thinkRev) {
+        if (thinkRev == 0) return@LaunchedEffect
+        val refreshed = withContext(Dispatchers.IO) {
+            msgs.map { it.copy(thinking = db.thinkingOf(it.id)) }
+        }
+        msgs = refreshed
+    }
+
     // 滑到顶续旧页，滑到底续新页
     LaunchedEffect(hasMore, hasNewer) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.canScrollForward }
@@ -2128,7 +2188,8 @@ fun App() {
                 fp = f
                 setCfg(ctx, u, d, t, f)
             },
-            onBack = { showSettings = false }
+            onBack = { showSettings = false },
+            onThinkCleared = { thinkRev++ }
         )
         return
     }
@@ -2261,10 +2322,10 @@ fun App() {
                 var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
                 setJobId(jobId)
                 var resubmit = 0
-                var waitMs = 1200L
+                var waitMs = 1000L
                 while (true) {
                     delay(waitMs)
-                    waitMs = 1200L
+                    waitMs = 1000L
                     // 插件重启会把任务清掉，遇到 404 就自动重投一次
                     // 网络抽风（超时/断一下）：重试 3 次，每次隔 5 秒；连上了就继续正常显示
                     var retryN = 0
@@ -2299,17 +2360,24 @@ fun App() {
                         val rImgs = parts.filter { it.type == "image" }.map { it.url }
                         val audios = parts.filter { it.type == "audio" }.map { it.url }
                         val videos = parts.filter { it.type == "video" }.map { it.url }
+                        val thinking = jj.optString("thinking")
+                        var thinkLeft = thinking.ifBlank { null }
+                        val takeThink: () -> String? = {
+                            val t = thinkLeft
+                            thinkLeft = null
+                            t
+                        }
                         if (texts.isNotEmpty() || (rImgs.isEmpty() && audios.isEmpty() && videos.isEmpty())) {
-                            pushMsg(dbNow.insert("bot", texts.ifEmpty { "（空白）" }))
+                            pushMsg(dbNow.insert("bot", texts.ifEmpty { "（空白）" }, thinking = takeThink()))
                         }
                         if (rImgs.isNotEmpty()) {
-                            pushMsg(dbNow.insert("bot", "", encodeImages(rImgs)))
+                            pushMsg(dbNow.insert("bot", "", encodeImages(rImgs), thinking = takeThink()))
                         }
                         for (au in audios) {
-                            pushMsg(dbNow.insert("bot", "", null, audioUrl = au))
+                            pushMsg(dbNow.insert("bot", "", null, audioUrl = au, thinking = takeThink()))
                         }
                         for (vd in videos) {
-                            pushMsg(dbNow.insert("bot", "", null, videoUrl = vd))
+                            pushMsg(dbNow.insert("bot", "", null, videoUrl = vd, thinking = takeThink()))
                         }
                         break
                     }
@@ -2329,7 +2397,8 @@ fun App() {
                     val np = Progress(
                         stage = j.optString("stage").ifEmpty { "处理中" },
                         elapsed = jj.optDouble("elapsed", 0.0).toInt(),
-                        idle = jj.optDouble("idle", 0.0).toInt()
+                        idle = jj.optDouble("idle", 0.0).toInt(),
+                        thinking = jj.optString("thinking")
                     )
                     val idx = pending.indexOfFirst { it.key == key }
                     if (idx >= 0) pending[idx] = pending[idx].copy(progress = np)
@@ -2543,7 +2612,7 @@ fun App() {
                         )
                     }
                     itemsIndexed(pending.filter { it.model == model }, key = { _, it -> "p${it.key}" }) { _, job ->
-                        TypingBubble(job.progress, job.jobId, job.cancelling) { cancelJob(job.key) }
+                        TypingBubble(job.progress, job.jobId, job.cancelling, fontSize) { cancelJob(job.key) }
                     }
                 }
             }
@@ -2919,7 +2988,10 @@ fun App() {
                         if (!toolOpen) saveMenuOrder(ctx, menuList.map { it.id })
                     },
                     contentPadding = PaddingValues(0.dp),
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (toolOpen) Color(0xFF223044) else Color.Transparent)
                 ) {
                     PlusIcon(Accent)
                 }
@@ -3363,6 +3435,7 @@ fun Bubble(
     var optionsOpen by remember(m.id) { mutableStateOf(false) }
     var pendingSelect by remember(m.id) { mutableStateOf(false) }
     var selecting by remember(m.id) { mutableStateOf(false) }
+    var thinkOpen by remember(m.id) { mutableStateOf(false) }
     LaunchedEffect(selecting) { onSelecting(selecting) }
     LaunchedEffect(clearTrigger) {
         if (clearTrigger > 0 && selecting) selecting = false
@@ -3447,6 +3520,51 @@ fun Bubble(
                 }
                 .padding(horizontal = 13.dp, vertical = 9.dp)
         ) {
+            if (m.hasThinking) {
+                val tText = m.thinking
+                if (!tText.isNullOrEmpty()) {
+                    val tSize = (fontSize - 4f).coerceAtLeast(9f)
+                    Text(
+                        if (thinkOpen) "折叠思考" else "展开思考",
+                        color = Accent,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { thinkOpen = !thinkOpen }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    if (thinkOpen) {
+                        Box(
+                            Modifier
+                                .padding(top = 4.dp, bottom = 4.dp)
+                                .fillMaxWidth()
+                                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.75f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF121922))
+                                .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
+                        ) {
+                            Text(
+                                tText,
+                                color = FaintText,
+                                fontSize = tSize.sp,
+                                lineHeight = (tSize * 1.35f).sp,
+                                fontFamily = LocalChatFont.current,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        "思考已清理",
+                        color = FaintText,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                }
+            }
             if (m.text.isNotEmpty()) {
                 val textColor = if (m.cancelled) Color(0xFF7C8796) else TextColor
                 if (selecting) {
@@ -3574,6 +3692,7 @@ fun TypingBubble(
     p: Progress?,
     jobId: String? = null,
     cancelling: Boolean = false,
+    fontSize: Float = 15f,
     onCancel: () -> Unit = {}
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -3596,6 +3715,41 @@ fun TypingBubble(
                 }
                 .padding(horizontal = 14.dp, vertical = 9.dp)
         ) {
+            val thinking = p?.thinking.orEmpty()
+            if (thinking.isNotEmpty()) {
+                var expanded by remember(jobId) { mutableStateOf(false) }
+                val tSize = (fontSize - 4f).coerceAtLeast(9f)
+                val tLine = tSize * 1.35f
+                val scroll = rememberScrollState()
+                val collapsedH = with(LocalDensity.current) { (tLine * 6f).sp.toDp() }
+                val maxH = LocalConfiguration.current.screenHeightDp.dp * 0.75f
+                LaunchedEffect(thinking, expanded, scroll.maxValue) {
+                    if (!expanded) scroll.scrollTo(scroll.maxValue)
+                }
+                Box(
+                    Modifier
+                        .padding(bottom = 6.dp)
+                        .widthIn(max = 260.dp)
+                        .heightIn(max = maxH)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF121922))
+                        .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        thinking,
+                        color = FaintText,
+                        fontSize = tSize.sp,
+                        lineHeight = tLine.sp,
+                        fontFamily = LocalChatFont.current,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (expanded) Modifier else Modifier.heightIn(max = collapsedH))
+                            .verticalScroll(scroll, enabled = expanded)
+                    )
+                }
+            }
             Text("…", color = FaintText)
             if (cancelling) {
                 Text("正在中断…", color = FaintText, fontSize = 11.sp)
@@ -4801,7 +4955,8 @@ fun SettingsPanel(
     fontFam0: String = "",
     onFontFam: (String) -> Unit = {},
     latin0: String = "",
-    onLatin: (String) -> Unit = {}
+    onLatin: (String) -> Unit = {},
+    onThinkCleared: () -> Unit = {}
 ) {
     var url by remember { mutableStateOf(url0) }
     var dev by remember { mutableStateOf(dev0) }
@@ -4992,6 +5147,85 @@ fun SettingsPanel(
         if (exportMsg.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             Text(exportMsg, color = FaintText, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+
+        var thinkOpen by remember { mutableStateOf(false) }
+        var thinkBytesText by remember { mutableStateOf("读取中…") }
+        var thinkReload by remember { mutableStateOf(0) }
+        LaunchedEffect(thinkReload) {
+            thinkBytesText = withContext(Dispatchers.IO) {
+                fmtBytes(ChatDb(ctx, appModel.value).thinkBytes())
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF111A24))
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("思考数据", color = TextColor, fontSize = 14.sp)
+            Spacer(Modifier.weight(1f))
+            Text(thinkBytesText, color = Accent, fontSize = 13.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF111A24))
+                .clickable { thinkOpen = !thinkOpen }
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("清理思考", color = TextColor, fontSize = 14.sp)
+            Spacer(Modifier.weight(1f))
+            Text(if (thinkOpen) "收起 ﹀" else "选范围 ﹀", color = Accent, fontSize = 13.sp)
+        }
+        if (thinkOpen) {
+            Spacer(Modifier.height(6.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF111A24))
+            ) {
+                listOf(
+                    "所有" to 0L,
+                    "一天前" to 1L,
+                    "三天前" to 3L,
+                    "七天前" to 7L
+                ).forEach { (label, days) ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                scope.launch {
+                                    val cutoff = if (days <= 0L) null
+                                        else System.currentTimeMillis() - days * 24L * 60L * 60L * 1000L
+                                    withContext(Dispatchers.IO) {
+                                        ChatDb(ctx, appModel.value).clearThinking(cutoff)
+                                    }
+                                    thinkReload++
+                                    onThinkCleared()
+                                    Toast.makeText(ctx, "已清理思考数据", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, color = TextColor, fontSize = 14.sp)
+                    }
+                }
+            }
+            Text(
+                "只删除思考内容，聊天记录保留",
+                color = FaintText,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
         }
         Spacer(Modifier.height(12.dp))
 

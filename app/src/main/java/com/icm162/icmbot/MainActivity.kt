@@ -3029,7 +3029,7 @@ fun App() {
                     ),
                     visualTransformation = LatinTrans(LocalLatinFam.current),
                     cursorBrush = SolidColor(Accent),
-                    maxLines = 4
+                    maxLines = 8
                 )
             }
             Spacer(Modifier.width(8.dp))

@@ -73,3 +73,39 @@ jobs:
           else
             gh release create "$TAG" /tmp/icmbot.apk#icmbot.apk --title "icmbot $TAG" --notes "自动构建 ${GITHUB_SHA}"
           fi
+
+  notify:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Notify gateway
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          CONCLUSION: ${{ needs.build.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CI_NOTIFY_TOKEN: ${{ secrets.CI_NOTIFY_TOKEN }}
+        run: |
+          export TAG="v$((68 + GITHUB_RUN_NUMBER))"
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["TAG"]
+          conclusion = os.environ.get("CONCLUSION", "")
+          repo = os.environ.get("REPO", "")
+          payload = {
+              "repo": repo,
+              "tag": tag,
+              "sha": os.environ.get("SHA", ""),
+              "conclusion": conclusion,
+              "run_url": os.environ.get("RUN_URL", ""),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}" if conclusion == "success" else "",
+          }
+          with open("/tmp/ci_notify.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False)
+          PY
+          curl -sk -X POST https://8.137.81.63:6200/api/ci_notify \
+            -H "Content-Type: application/json" \
+            -H "X-CI-Token: $CI_NOTIFY_TOKEN" \
+            --data @/tmp/ci_notify.json

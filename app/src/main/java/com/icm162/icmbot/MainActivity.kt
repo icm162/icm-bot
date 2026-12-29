@@ -1521,7 +1521,8 @@ private data class KcLogItem(
     val name: String,
     val title: String,
     val time: String,
-    val status: String
+    val status: String,
+    val rc: Int? = null
 )
 
 private suspend fun apiKcLogs(
@@ -1553,7 +1554,8 @@ private suspend fun apiKcLogs(
                     name = name,
                     title = o.optString("title").trim().ifEmpty { name },
                     time = o.optString("time").trim(),
-                    status = o.optString("status").trim()
+                    status = o.optString("status").trim(),
+                    rc = if (o.has("rc") && !o.isNull("rc")) o.optInt("rc") else null
                 )
             )
         }
@@ -2835,14 +2837,17 @@ fun App() {
                             }
                         }
                         items.forEach { item ->
-                            val isDone = item.status == "done" || item.status == "0" || item.status == "rc=0"
+                            val isFailed = item.status == "failed" || (item.rc != null && item.rc != 0)
+                            val isDone = !isFailed && (item.status == "done" || item.status == "0" || item.status == "rc=0")
                             val isRunning = item.status == "running"
                             val statusLabel = when {
+                                isFailed -> "失败"
                                 isDone -> "完成"
                                 isRunning -> "运行中"
                                 else -> item.status
                             }
                             val statusColor = when {
+                                isFailed -> Color(0xFFFF8A80)
                                 isDone -> Color(0xFF7BD88F)
                                 isRunning -> Color(0xFF8FB8E0)
                                 else -> FaintText

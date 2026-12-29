@@ -1399,7 +1399,7 @@ private val CHECK_HTTP: OkHttpClient by lazy {
 
 private class GatewayAuthException : Exception("网关拒绝访问")
 
-private fun checkErrorText(e: Exception): String {
+private fun checkErrorText(e: Throwable): String {
     val raw = e.message ?: ""
     if (e is GatewayAuthException) return "网关拒绝访问"
     if (raw.contains("HTTP 401") || raw.contains("HTTP 403")) return "网关拒绝访问"

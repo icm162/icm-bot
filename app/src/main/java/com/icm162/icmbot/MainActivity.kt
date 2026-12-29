@@ -185,7 +185,10 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -219,14 +222,17 @@ import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
 import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -1201,6 +1207,88 @@ private suspend fun apiChatStart(
     }
 }
 
+// ---------------- 前台 SSE 通知 ----------------
+
+private val SSE_HTTP: OkHttpClient by lazy {
+    HTTP.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+}
+
+private data class SseEvent(val id: Long, val text: String, val kind: String)
+
+private fun sseLastIdKey(base: String): String =
+    "sse_last_event_id_" + base.trimEnd('/').hashCode()
+
+private fun getSseLastId(ctx: Context, base: String): Long =
+    sp(ctx).getLong(sseLastIdKey(base), 0L)
+
+private fun setSseLastId(ctx: Context, base: String, id: Long) {
+    sp(ctx).edit().putLong(sseLastIdKey(base), id).apply()
+}
+
+// 前台 SSE 长连接：阻塞读流直到断开或被取消（取消时 call.cancel() 打断读）
+private suspend fun sseStream(
+    base: String,
+    device: String,
+    token: String,
+    lastId: Long,
+    onConnected: () -> Unit,
+    onEvent: suspend (SseEvent) -> Unit
+) {
+    val reqB = Request.Builder()
+        .url(base.trimEnd('/') + "/api/events")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .header("Accept", "text/event-stream")
+        .get()
+    if (lastId > 0) reqB.header("Last-Event-ID", lastId.toString())
+    val call = SSE_HTTP.newCall(reqB.build())
+    val job = coroutineContext[Job]
+    val handle = job?.invokeOnCompletion { call.cancel() }
+    try {
+        withContext(Dispatchers.IO) {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+                onConnected()
+                val src = resp.body?.source() ?: throw RuntimeException("empty body")
+                val dataLines = ArrayList<String>()
+                var evId = 0L
+                while (true) {
+                    val line = src.readUtf8Line() ?: break
+                    if (line.isEmpty()) {
+                        if (dataLines.isEmpty()) continue
+                        val payload = dataLines.joinToString("\n")
+                        dataLines.clear()
+                        val fallback = evId
+                        evId = 0L
+                        val o = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                        val id = o.optLong("id", fallback).let { if (it > 0) it else fallback }
+                        val text = o.optString("text", "")
+                        val kind = o.optString("kind", "")
+                        if (text.isNotEmpty()) onEvent(SseEvent(id, text, kind))
+                        continue
+                    }
+                    if (line.startsWith(":")) continue
+                    val colon = line.indexOf(':')
+                    val field = if (colon >= 0) line.substring(0, colon) else line
+                    var value = if (colon >= 0) line.substring(colon + 1) else ""
+                    if (value.startsWith(" ")) value = value.substring(1)
+                    when (field) {
+                        "data" -> dataLines.add(value)
+                        "id" -> value.trim().toLongOrNull()?.let { evId = it }
+                    }
+                }
+            }
+        }
+    } finally {
+        handle?.dispose()
+    }
+}
+
 private suspend fun apiJob(
     base: String,
     device: String,
@@ -1675,6 +1763,79 @@ fun App() {
     }
     LaunchedEffect(atBottom) {
         if (atBottom) unreadCount = 0
+    }
+    // 前台时连网关 SSE 收 CI 通知；退后台立即断开，靠 QQ 通知兜底
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, url, device, token, db, model) {
+        if (url.isBlank() || device.isBlank() || token.isBlank()) {
+            onDispose { }
+        } else {
+            var connJob: Job? = null
+            val start: () -> Unit = {
+                if (connJob == null || connJob?.isActive != true) {
+                    connJob = scope.launch {
+                        var lastId = getSseLastId(ctx, url)
+                        var backoff = 3000L
+                        while (isActive) {
+                            try {
+                                sseStream(
+                                    base = url,
+                                    device = device,
+                                    token = token,
+                                    lastId = lastId,
+                                    onConnected = { backoff = 3000L },
+                                    onEvent = { ev ->
+                                        if (!(ev.id > 0 && ev.id <= lastId)) {
+                                            val m = runCatching {
+                                                withContext(Dispatchers.IO) { db.insert("bot", ev.text) }
+                                            }.getOrNull()
+                                            if (m != null) {
+                                                if (ev.id > 0) {
+                                                    lastId = ev.id
+                                                    withContext(Dispatchers.IO) { setSseLastId(ctx, url, ev.id) }
+                                                }
+                                                withContext(Dispatchers.Main) {
+                                                    if (appModel.value == model) {
+                                                        val wasBottom = atBottom
+                                                        msgs = msgs + m
+                                                        if (!wasBottom) unreadCount += 1
+                                                        bottomTick++
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                // 断线/异常，下面退避重连
+                            }
+                            if (!isActive) break
+                            delay(backoff)
+                            backoff = (backoff * 2).coerceAtMost(30_000L)
+                        }
+                    }
+                }
+            }
+            val stop: () -> Unit = {
+                connJob?.cancel()
+                connJob = null
+            }
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> start()
+                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> stop()
+                    else -> {}
+                }
+            }
+            lifecycle.addObserver(observer)
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
+            onDispose {
+                lifecycle.removeObserver(observer)
+                stop()
+            }
+        }
     }
     val focus = LocalFocusManager.current
     val kb = LocalSoftwareKeyboardController.current

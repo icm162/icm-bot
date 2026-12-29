@@ -1994,6 +1994,8 @@ fun App() {
     var showStatus by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
     var showModels by remember { mutableStateOf(false) }
+    var showChatRoom by remember { mutableStateOf(false) }
+    val chatRoomMsgs = remember { mutableStateListOf<ChatRoomMsg>() }
     var bottomTick by remember { mutableStateOf(0) }
     // 只有用户自己呆在底部时才跟着新消息滚；划上去之后就不许再拽人
     var stickBottom by remember { mutableStateOf(true) }
@@ -2136,6 +2138,7 @@ fun App() {
     BackHandler(enabled = showStatus) { showStatus = false }
     BackHandler(enabled = showProfile) { showProfile = false }
     BackHandler(enabled = showModels) { showModels = false }
+    BackHandler(enabled = showChatRoom) { showChatRoom = false }
 
     // 切模型：换到该模型自己的库，把消息列表整个换掉
     LaunchedEffect(model) {
@@ -2366,6 +2369,14 @@ fun App() {
                 jumpTo(m)
             },
             onBack = { showStars = false }
+        )
+        return
+    }
+
+    if (showChatRoom) {
+        ChatRoomPanel(
+            messages = chatRoomMsgs,
+            onBack = { showChatRoom = false }
         )
         return
     }
@@ -2660,6 +2671,7 @@ fun App() {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                TopBarSlot({ showChatRoom = true }) { PlusIcon(Accent) }
                 TopBarAction("★", Accent, 24) { showStars = true }
                 TopBarSlot({ showSearch = true }) { SearchIcon(Accent) }
                 TopBarSlot({ showStatus = true }) { LinkGlyph(Accent) }
@@ -8947,5 +8959,275 @@ private fun renderEnv(env: String, content: String): String {
         "Vmatrix" -> "‖$body‖"
         "cases" -> "{$body}"
         else -> body
+    }
+}
+
+private data class ChatRoomMsg(
+    val id: Long,
+    val text: String = "",
+    val imageUrl: String = ""
+)
+
+private const val CHAT_ROOM_MEMBERS_KEY = "chat_room_members"
+
+private fun chatRoomMembers(ctx: Context): List<String> {
+    val raw = sp(ctx).getString(CHAT_ROOM_MEMBERS_KEY, "") ?: ""
+    return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+}
+
+private fun saveChatRoomMembers(ctx: Context, ids: List<String>) {
+    sp(ctx).edit().putString(CHAT_ROOM_MEMBERS_KEY, ids.distinct().joinToString(",")).apply()
+}
+
+@Composable
+private fun HamburgerIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(20.dp)) {
+        val w = size.width
+        val sw = w * 0.09f
+        drawLine(color, Offset(w * 0.15f, w * 0.28f), Offset(w * 0.85f, w * 0.28f), sw, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.15f, w * 0.50f), Offset(w * 0.85f, w * 0.50f), sw, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.15f, w * 0.72f), Offset(w * 0.85f, w * 0.72f), sw, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun ChatRoomPanel(
+    messages: MutableList<ChatRoomMsg>,
+    onBack: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val imageLoader = remember { buildImageLoader(ctx) }
+    var sidebarOpen by remember { mutableStateOf(true) }
+    val members = remember {
+        mutableStateListOf<String>().also { it.addAll(chatRoomMembers(ctx)) }
+    }
+    val personaIds = remember { allPersonaIds(ctx) }
+    var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val pickLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val path = withContext(Dispatchers.IO) { savePicked(ctx, uri) }
+                if (path != null) messages.add(ChatRoomMsg(System.nanoTime(), imageUrl = path))
+            }
+        }
+    }
+
+    fun persist() = saveChatRoomMembers(ctx, members)
+
+    BackHandler { onBack() }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(BgColor)
+            .safeDrawingPadding()
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(BarColor)
+                .padding(start = 8.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TopBarSlot({ sidebarOpen = !sidebarOpen }) { HamburgerIcon(Accent) }
+            Spacer(Modifier.width(6.dp))
+            Text("聊天室", color = TextColor, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+        }
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            if (sidebarOpen) {
+                Column(
+                    Modifier
+                        .width(228.dp)
+                        .fillMaxHeight()
+                        .background(Color(0xFF111A24))
+                ) {
+                    Text(
+                        "本地人格",
+                        color = FaintText,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(personaIds, key = { it }) { id ->
+                            val joined = id in members
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (joined) members.remove(id)
+                                        else if (id !in members) members.add(id)
+                                        persist()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ModelAvatar(id, 34)
+                                Spacer(Modifier.width(8.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        botNameOf(ctx, id),
+                                        color = TextColor,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        if (joined) "已加入" else "未加入",
+                                        color = if (joined) Accent else FaintText,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                if (joined) {
+                                    TextButton(
+                                        onClick = {
+                                            members.remove(id)
+                                            persist()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("踢出", color = Color(0xFFFF8A80), fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Box(Modifier.width(1.dp).fillMaxHeight().background(Color(0xFF223044)))
+            }
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (messages.isEmpty()) {
+                        Text(
+                            "聊天室还没有消息，发条消息试试吧。",
+                            color = FaintText,
+                            fontSize = 13.sp,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(vertical = 10.dp)
+                        ) {
+                            items(messages, key = { it.id }) { m ->
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Column(
+                                        Modifier
+                                            .widthIn(max = 260.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(UserBubble)
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalAlignment = Alignment.End
+                                    ) {
+                                        if (m.imageUrl.isNotEmpty()) {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(ctx)
+                                                    .data(m.imageUrl)
+                                                    .crossfade(true)
+                                                    .build(),
+                                                imageLoader = imageLoader,
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(140.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0xFF101820))
+                                            )
+                                        }
+                                        if (m.text.isNotEmpty()) {
+                                            if (m.imageUrl.isNotEmpty()) Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                m.text,
+                                                color = TextColor,
+                                                fontSize = 15.sp,
+                                                fontFamily = LocalChatFont.current
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TopBarSlot({
+                        pickLauncher.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    }) { PlusIcon(Accent) }
+                    Spacer(Modifier.width(4.dp))
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(Color(0xFF1B2430))
+                            .border(1.dp, Color(0xFF2C3642), RoundedCornerShape(19.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (input.isEmpty()) {
+                            Text(
+                                "说点什么…",
+                                color = FaintText,
+                                fontSize = 15.sp,
+                                fontFamily = LocalChatFont.current
+                            )
+                        }
+                        BasicTextField(
+                            value = input,
+                            onValueChange = { input = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = TextStyle(
+                                fontSize = 15.sp,
+                                lineHeight = 21.sp,
+                                fontFamily = LocalChatFont.current,
+                                color = TextColor
+                            ),
+                            visualTransformation = LatinTrans(LocalLatinFam.current),
+                            cursorBrush = SolidColor(Accent),
+                            maxLines = 8
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val t = input.trim()
+                            if (t.isNotEmpty()) {
+                                messages.add(ChatRoomMsg(System.nanoTime(), text = t))
+                                input = ""
+                            }
+                        },
+                        enabled = input.isNotBlank(),
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp).widthIn(min = 64.dp)
+                    ) {
+                        Text("发送", fontSize = 15.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
     }
 }

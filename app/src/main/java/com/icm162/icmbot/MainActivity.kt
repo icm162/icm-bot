@@ -6001,16 +6001,12 @@ private fun ProfilePanel(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("模型", color = FaintText, fontSize = 10.sp)
-                    Spacer(Modifier.height(2.dp))
                     Text(
                         (selectedLabel.ifEmpty { "选择模型" }) + " ▾",
                         color = Accent,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 11.sp,
                         textAlign = TextAlign.End,
-                        modifier = Modifier.widthIn(max = 110.dp)
+                        modifier = Modifier.widthIn(max = 150.dp)
                     )
                 }
             }

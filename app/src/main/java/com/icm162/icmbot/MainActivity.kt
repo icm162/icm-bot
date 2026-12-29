@@ -515,7 +515,18 @@ private fun defaultSubOf(model: String): String = when (model) {
     "gpt" -> "白龙"
     "claude" -> "圣女"
     "gemini" -> "哈基米"
-    else -> "病娇鱼"
+    "deepseek" -> "病娇鱼"
+    else -> if (model.startsWith("p_")) "" else "病娇鱼"
+}
+
+private fun defaultProviderOf(model: String): String = when (model) {
+    "deepseek" -> "deepseek/deepseek-flash"
+    "qwen" -> "qwen/qwen3.8-flash"
+    "grok" -> "grok/grok-4.5"
+    "gpt" -> "gpt-astra/gpt-6.3-astra"
+    "claude" -> "claude-L/claude-opus-5-5"
+    "gemini" -> "gemini/gemini-3.8-flash"
+    else -> ""
 }
 
 private fun botName(): String = appBotName.value.ifBlank { modelLabel(appModel.value) }
@@ -528,6 +539,30 @@ private fun setModel(ctx: Context, v: String) {
     sp(ctx).edit().putString("model", v).apply()
     loadProfileForModel(ctx, v)
 }
+
+// 本地人格列表：存逗号分隔的 id，首次默认沿用老的六个
+private fun allPersonaIds(ctx: Context): List<String> {
+    val raw = sp(ctx).getString("persona_ids", null) ?: return MODELS.map { it.first }
+    val ids = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    return if (ids.isEmpty()) MODELS.map { it.first } else ids
+}
+
+private fun savePersonaIds(ctx: Context, ids: List<String>) {
+    sp(ctx).edit().putString("persona_ids", ids.joinToString(",")).apply()
+}
+
+private fun addPersonaId(ctx: Context, id: String) {
+    val cur = allPersonaIds(ctx)
+    if (id !in cur) savePersonaIds(ctx, cur + id)
+}
+
+private fun removePersonaId(ctx: Context, id: String) {
+    val cur = allPersonaIds(ctx).filter { it != id }
+    if (cur.isNotEmpty()) savePersonaIds(ctx, cur)
+}
+
+private fun botNameOf(ctx: Context, id: String): String =
+    getBotName(ctx, id).ifBlank { modelLabel(id) }
 
 // 每个模型一套自己的名字、副标题、头像；deepseek 沿用旧 key
 private fun pKey(base: String, model: String): String =
@@ -637,6 +672,46 @@ private fun setBotSub(ctx: Context, v: String, model: String = appModel.value) {
 private fun setBotAvatar(ctx: Context, v: String, model: String = appModel.value) {
     if (model == appModel.value) appAvatarPath.value = v
     sp(ctx).edit().putString(pKey("botAvatar", model), v).apply()
+}
+
+// 每个人格各自选中的 provider_id 和显示用的模型名
+private fun getProviderId(ctx: Context, model: String = appModel.value): String {
+    val raw = sp(ctx).getString(pKey("provider", model), "") ?: ""
+    if (raw.isNotEmpty()) return raw
+    val def = defaultProviderOf(model)
+    if (def.isNotEmpty()) return def
+    return defaultProviderOf(DEF_MODEL)
+}
+
+private fun getProviderLabel(ctx: Context, model: String = appModel.value): String {
+    val raw = sp(ctx).getString(pKey("providerLabel", model), "") ?: ""
+    if (raw.isNotEmpty()) return raw
+    return defaultProviderOf(model)
+}
+
+private fun setPersonaProvider(ctx: Context, model: String, providerId: String, label: String) {
+    sp(ctx).edit()
+        .putString(pKey("provider", model), providerId)
+        .putString(pKey("providerLabel", model), label)
+        .apply()
+}
+
+private fun clearPersonaLocal(ctx: Context, model: String) {
+    val avatar = getBotAvatar(ctx, model)
+    val e = sp(ctx).edit()
+    for (k in listOf(
+        "accent", "theme", "bubbleUser", "bubbleBot", "thinkBg",
+        "botName", "botSub", "botAvatar", "provider", "providerLabel"
+    )) {
+        e.remove(pKey(k, model))
+    }
+    e.remove("draft_" + model)
+    e.remove("bal_" + model)
+    e.apply()
+    if (avatar.isNotEmpty()) {
+        val p = if (avatar.startsWith("file://")) Uri.parse(avatar).path ?: avatar else avatar
+        runCatching { File(p).delete() }
+    }
 }
 
 @Composable
@@ -1009,6 +1084,12 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
     fun dropAll() {
         w.delete("msg", null, null)
     }
+
+    fun clearAll() {
+        w.delete("msg", null, null)
+        w.delete("think", null, null)
+        runCatching { w.delete("sqlite_sequence", "name = ?", arrayOf("msg")) }
+    }
 }
 
 // 旧的 SharedPreferences 记录一次性搬进 SQLite
@@ -1261,10 +1342,12 @@ private suspend fun apiChatStart(
     text: String,
     images: List<String> = emptyList(),
     model: String = "deepseek",
+    provider: String = "",
     quoteImgs: List<String> = emptyList(),
     quoteVideo: String? = null
 ): String = withContext(Dispatchers.IO) {
     val jb = JSONObject().put("text", text).put("mode", "async").put("model", model)
+        .put("provider", provider)
     if (images.isNotEmpty()) {
         val arr = JSONArray()
         images.forEach { arr.put(JSONObject().put("data", it)) }
@@ -1508,47 +1591,6 @@ private fun parseParts(j: JSONObject): List<Part> {
     return out
 }
 
-private suspend fun apiPersonasList(
-    base: String,
-    device: String,
-    token: String,
-    model: String
-): JSONObject = withContext(Dispatchers.IO) {
-    val req = Request.Builder()
-        .url(base.trimEnd('/') + "/api/personas?model=" + model)
-        .header("X-Device-Id", device)
-        .header("X-Token", token)
-        .get()
-        .build()
-    HTTP.newCall(req).execute().use { r ->
-        val s = r.body?.string() ?: ""
-        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
-        JSONObject(s)
-    }
-}
-
-private suspend fun apiPersonaSelect(
-    base: String,
-    device: String,
-    token: String,
-    model: String,
-    personaId: String
-): JSONObject = withContext(Dispatchers.IO) {
-    val body = JSONObject().put("model", model).put("persona_id", personaId).toString()
-        .toRequestBody("application/json".toMediaType())
-    val req = Request.Builder()
-        .url(base.trimEnd('/') + "/api/persona/select")
-        .header("X-Device-Id", device)
-        .header("X-Token", token)
-        .post(body)
-        .build()
-    HTTP.newCall(req).execute().use { r ->
-        val s = r.body?.string() ?: ""
-        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
-        JSONObject(s)
-    }
-}
-
 private suspend fun apiPersonaGet(
     base: String,
     device: String,
@@ -1614,17 +1656,24 @@ private suspend fun apiBalance(
     }
 }
 
-private suspend fun apiProvidersRefresh(
+private data class ModelOption(
+    val providerId: String,
+    val model: String,
+    val enabled: Boolean,
+    val label: String
+)
+
+private suspend fun apiModels(
     base: String,
     device: String,
-    token: String,
-    refresh: Boolean
+    token: String
 ): JSONObject = withContext(Dispatchers.IO) {
-    val b = Request.Builder()
-        .url(base.trimEnd('/') + if (refresh) "/api/providers/refresh" else "/api/providers")
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/models")
         .header("X-Device-Id", device)
         .header("X-Token", token)
-    val req = (if (refresh) b.post("".toRequestBody(null)) else b.get()).build()
+        .get()
+        .build()
     HTTP.newCall(req).execute().use { r ->
         val s = r.body?.string() ?: ""
         if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
@@ -1632,8 +1681,44 @@ private suspend fun apiProvidersRefresh(
     }
 }
 
-private fun providerModelOf(j: JSONObject, model: String): String =
-    j.optJSONObject("providers")?.optJSONObject(model)?.optString("model") ?: ""
+private fun parseModelOptions(j: JSONObject): List<ModelOption> {
+    val arr = j.optJSONArray("models") ?: return emptyList()
+    val out = ArrayList<ModelOption>()
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val pid = o.optString("provider_id").trim()
+        if (pid.isEmpty()) continue
+        val m = o.optString("model").trim()
+        val label = o.optString("label").trim().ifEmpty { m.ifEmpty { pid } }
+        out.add(ModelOption(pid, m, o.optBoolean("enable", true), label))
+    }
+    return out
+}
+
+private fun modelOptionMatches(opt: ModelOption, providerId: String): Boolean =
+    opt.providerId == providerId ||
+        (opt.model.isNotEmpty() && opt.providerId + "/" + opt.model == providerId)
+
+private suspend fun apiPersonaDelete(
+    base: String,
+    device: String,
+    token: String,
+    personaId: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val body = JSONObject().put("persona_id", personaId).toString()
+        .toRequestBody("application/json".toMediaType())
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/persona/delete")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .post(body)
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        JSONObject(s)
+    }
+}
 
 // 圈＋菜单项：网关 /api/menu 下发，app 只认 action 里的内置动作，其他都是发一句话
 data class MenuItem(
@@ -2239,6 +2324,9 @@ fun App() {
 
     if (showModels) {
         ModelsPanel(
+            url = url,
+            device = device,
+            token = token,
             onPick = {
                 setModel(ctx, it)
                 showModels = false
@@ -2288,6 +2376,7 @@ fun App() {
         val imgs = parseImages(userMsg.imageUrl)
         val qImgs = parseImages(userMsg.quoteImgs)
         val qVid = userMsg.quoteVideo
+        val sendProvider = getProviderId(ctx, sendModel)
         val key = nextJobKey++
         pending.add(PendingJob(key, Progress("已投递", 0, 0), sendModel, userMsg.id))
         val pushMsg: (Msg) -> Unit = { m ->
@@ -2350,7 +2439,7 @@ fun App() {
                     val i = pending.indexOfFirst { it.key == key }
                     if (i >= 0) pending[i] = pending[i].copy(jobId = id)
                 }
-                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
+                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid) }
                 setJobId(jobId)
                 var resubmit = 0
                 var waitMs = 1000L
@@ -2370,7 +2459,7 @@ fun App() {
                             val raw = e.message ?: ""
                             if (raw.contains("HTTP 404") && resubmit < 2) {
                                 resubmit++
-                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
+                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid) }
                                 setJobId(jobId)
                             } else if (!netRetryable(e) || retryN >= NET_RETRY_MAX) {
                                 throw e
@@ -5215,9 +5304,10 @@ fun SettingsPanel(
         }
         Spacer(Modifier.height(12.dp))
 
-        val dbInfo = remember {
-            val n = MODELS.sumOf { ChatDb(ctx, it.first).count() }
-            val sz = MODELS.sumOf { dbSizeBytes(ctx, it.first) }
+        val personaIds = allPersonaIds(ctx)
+        val dbInfo = remember(personaIds.joinToString(",")) {
+            val n = personaIds.sumOf { ChatDb(ctx, it).count() }
+            val sz = personaIds.sumOf { dbSizeBytes(ctx, it) }
             "$n 条，占用 ${fmtBytes(sz)}"
         }
         Text("聊天记录：$dbInfo", color = FaintText, fontSize = 13.sp)
@@ -5241,7 +5331,7 @@ fun SettingsPanel(
         ) {
             Text("导出聊天记录", color = TextColor, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
-            Text(if (exportOpen) "收起 ﹀" else "选模型 ﹀", color = Accent, fontSize = 13.sp)
+            Text(if (exportOpen) "收起 ﹀" else "选人格 ﹀", color = Accent, fontSize = 13.sp)
         }
         if (exportOpen) {
             Spacer(Modifier.height(6.dp))
@@ -5252,7 +5342,8 @@ fun SettingsPanel(
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF111A24))
             ) {
-                MODELS.forEach { (mid, label) ->
+                personaIds.forEach { mid ->
+                    val label = botNameOf(ctx, mid)
                     val n = remember(mid, exportOpen) { ChatDb(ctx, mid).count() }
                     val sz = remember(mid, exportOpen) { dbSizeBytes(ctx, mid) }
                     Row(
@@ -5282,7 +5373,7 @@ fun SettingsPanel(
                 }
             }
             Text(
-                "点模型名导出成 json",
+                "点人格名导出成 json",
                 color = FaintText,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 6.dp, start = 4.dp)
@@ -5697,6 +5788,7 @@ private fun ProfilePanel(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val persona = appModel.value
     var total by remember { mutableStateOf(-1) }
     var stars by remember { mutableStateOf(-1) }
     var firstTs by remember { mutableStateOf(0L) }
@@ -5706,16 +5798,20 @@ private fun ProfilePanel(
     var colorMenu by remember { mutableStateOf(false) }
     var personaOpen by remember { mutableStateOf(false) }
     var personaText by remember { mutableStateOf("") }
-    var personaId by remember { mutableStateOf("") }
     var personaName by remember { mutableStateOf("") }
-    var personaList by remember { mutableStateOf(listOf<Pair<String, String>>()) }
-    var personaMenu by remember { mutableStateOf(false) }
     var personaMsg by remember { mutableStateOf("") }
     var personaBusy by remember { mutableStateOf(false) }
-    var balText by remember { mutableStateOf(getBal(ctx, appModel.value).ifEmpty { "还没查过，点右边" }) }
+    var balText by remember(persona) {
+        mutableStateOf(getBal(ctx, persona).ifEmpty { "还没查过，点右边" })
+    }
     var balBusy by remember { mutableStateOf(false) }
-    var provModel by remember { mutableStateOf("") }
-    var provBusy by remember { mutableStateOf(false) }
+    var selectedProvider by remember(persona) { mutableStateOf(getProviderId(ctx, persona)) }
+    var selectedLabel by remember(persona) { mutableStateOf(getProviderLabel(ctx, persona)) }
+    var modelOpen by remember { mutableStateOf(false) }
+    var modelList by remember { mutableStateOf(listOf<ModelOption>()) }
+    var modelLoading by remember { mutableStateOf(false) }
+    var modelError by remember { mutableStateOf("") }
+    var modelReload by remember { mutableStateOf(0) }
     val balSpin = rememberInfiniteTransition()
     val balAngle by balSpin.animateFloat(
         initialValue = 0f,
@@ -5723,45 +5819,54 @@ private fun ProfilePanel(
         animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
         label = "balAngle"
     )
-    // 一进 profile 就把当前绑定的人格拉回来，别等点进弹窗才显示
-    LaunchedEffect(Unit) {
+    // 一进 profile 就把当前人格的提示词拉回来
+    LaunchedEffect(persona) {
         try {
-            val j = apiPersonaGet(url, device, token, appModel.value)
+            val j = apiPersonaGet(url, device, token, persona, persona)
             if (j.optBoolean("ok")) {
-                personaId = j.optString("persona_id")
-                personaName = j.optString("name").ifEmpty { j.optString("persona_id") }
+                personaName = j.optString("name").ifEmpty { botNameOf(ctx, persona) }
                 personaText = j.optString("system_prompt")
             }
         } catch (_: Exception) {
         }
     }
-    // 进来先把网关刚读到的模型名拉一下
-    LaunchedEffect(Unit) {
+    LaunchedEffect(modelOpen, modelReload) {
+        if (!modelOpen) return@LaunchedEffect
+        modelLoading = true
+        modelError = ""
+        modelList = emptyList()
         try {
-            val j = apiProvidersRefresh(url, device, token, false)
-            if (j.optBoolean("ok")) provModel = providerModelOf(j, appModel.value)
-        } catch (_: Exception) {
-        }
-    }
-    val refreshProv = {
-        if (!provBusy) {
-            provBusy = true
-            scope.launch {
-                try {
-                    val j = apiProvidersRefresh(url, device, token, true)
-                    provModel = if (j.optBoolean("ok")) providerModelOf(j, appModel.value)
-                    else j.optString("error", "")
-                } catch (e: Exception) {
-                    provModel = ""
+            val j = apiModels(url, device, token)
+            if (!j.optBoolean("ok", false)) {
+                modelError = j.optString("error", "加载失败")
+            } else {
+                val opts = parseModelOptions(j)
+                modelList = opts
+                if (opts.isEmpty()) {
+                    modelError = "没有可用模型"
+                } else {
+                    val stored = sp(ctx).getString(pKey("provider", persona), "") ?: ""
+                    val effective = stored.ifEmpty { defaultProviderOf(persona) }
+                    val hit = if (effective.isNotEmpty()) {
+                        opts.firstOrNull { modelOptionMatches(it, effective) }
+                    } else null
+                    val chosen = hit ?: opts.firstOrNull { it.enabled }
+                    if (chosen != null) {
+                        setPersonaProvider(ctx, persona, chosen.providerId, chosen.label)
+                        selectedProvider = chosen.providerId
+                        selectedLabel = chosen.label
+                    }
                 }
-                provBusy = false
             }
+        } catch (e: Exception) {
+            modelError = "加载失败：" + (e.message ?: e.javaClass.simpleName)
         }
+        modelLoading = false
     }
     val queryBal = {
         if (!balBusy) {
             balBusy = true
-            val qm = appModel.value
+            val qm = persona
             scope.launch {
                 val res = try {
                     balToText(apiBalance(url, device, token, qm))
@@ -5823,7 +5928,7 @@ private fun ProfilePanel(
         ) {
             Spacer(Modifier.width(10.dp))
             Text(
-                modelLabel(appModel.value) + " 的主页",
+                botName() + " 的主页",
                 color = TextColor,
                 fontWeight = FontWeight.Bold,
                 fontSize = 17.sp,
@@ -5889,31 +5994,24 @@ private fun ProfilePanel(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                        Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = !provBusy) { refreshProv() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        BalRefreshIcon(
-                            color = if (provBusy) Accent else Accent.copy(alpha = 0.75f),
-                            angle = if (provBusy) balAngle else 0f
-                        )
-                    }
-                    if (provModel.isNotEmpty()) {
-                        Text(
-                            provModel,
-                            color = FaintText,
-                            fontSize = 9.sp,
-                            lineHeight = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.widthIn(max = 96.dp)
-                        )
-                    }
+                Column(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { modelOpen = true }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("模型", color = FaintText, fontSize = 10.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        (selectedLabel.ifEmpty { "选择模型" }) + " ▾",
+                        color = Accent,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.widthIn(max = 110.dp)
+                    )
                 }
             }
 
@@ -5937,38 +6035,15 @@ private fun ProfilePanel(
                     personaOpen = true
                     personaMsg = ""
                     personaText = ""
-                    personaList = emptyList()
-                    personaMenu = false
                     personaBusy = true
                     scope.launch {
                         try {
-                            val lst = apiPersonasList(url, device, token, appModel.value)
-                            if (lst.optBoolean("ok")) {
-                                val arr = lst.optJSONArray("personas")
-                                val items = ArrayList<Pair<String, String>>()
-                                if (arr != null) {
-                                    for (i in 0 until arr.length()) {
-                                        val o = arr.optJSONObject(i) ?: continue
-                                        val pid = o.optString("persona_id")
-                                        if (pid.isEmpty()) continue
-                                        val nm = o.optString("name").ifEmpty { pid }
-                                        items.add(pid to nm)
-                                    }
-                                }
-                                personaList = items
-                                val bound = lst.optString("bound").ifEmpty { items.firstOrNull()?.first ?: "" }
-                                val j = apiPersonaGet(url, device, token, appModel.value, bound)
-                                if (j.optBoolean("ok")) {
-                                    personaId = j.optString("persona_id")
-                                    personaName = j.optString("name").ifEmpty {
-                                        items.firstOrNull { it.first == personaId }?.second ?: personaId
-                                    }
-                                    personaText = j.optString("system_prompt")
-                                } else {
-                                    personaMsg = j.optString("error", "读取失败")
-                                }
+                            val j = apiPersonaGet(url, device, token, persona, persona)
+                            if (j.optBoolean("ok")) {
+                                personaName = j.optString("name").ifEmpty { botNameOf(ctx, persona) }
+                                personaText = j.optString("system_prompt")
                             } else {
-                                personaMsg = lst.optString("error", "读取人格列表失败")
+                                personaMsg = j.optString("error", "读取失败")
                             }
                         } catch (e: Exception) {
                             personaMsg = "读取失败：" + (e.message ?: e.javaClass.simpleName)
@@ -6099,85 +6174,6 @@ private fun ProfilePanel(
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                Box {
-                    val pickedName = personaList.firstOrNull { it.first == personaId }?.second
-                        ?: personaId.ifEmpty { "点这里选人格" }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF111A24))
-                            .clickable(enabled = !personaBusy && personaList.isNotEmpty()) {
-                                personaMenu = true
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("AstrBot 人格", color = FaintText, fontSize = 12.sp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            pickedName,
-                            color = TextColor,
-                            fontSize = 14.sp,
-                            fontFamily = LocalChatFont.current,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("▾", color = FaintText, fontSize = 12.sp)
-                    }
-                    DropdownMenu(
-                        expanded = personaMenu,
-                        onDismissRequest = { personaMenu = false }
-                    ) {
-                        personaList.forEach { (pid, nm) ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (pid == personaId) "✓ $nm" else nm,
-                                        color = TextColor,
-                                        fontSize = 13.sp
-                                    )
-                                },
-                                onClick = {
-                                    personaMenu = false
-                                    if (pid == personaId) return@DropdownMenuItem
-                                    personaBusy = true
-                                    personaMsg = "切换中…"
-                                    scope.launch {
-                                        try {
-                                            val sel = apiPersonaSelect(
-                                                url, device, token, appModel.value, pid
-                                            )
-                                            if (!sel.optBoolean("ok")) {
-                                                personaMsg = sel.optString("error", "切换失败")
-                                            } else {
-                                                val j = apiPersonaGet(
-                                                    url, device, token, appModel.value, pid
-                                                )
-                                                if (j.optBoolean("ok")) {
-                                                    personaId = j.optString("persona_id", pid)
-                                                    personaName = j.optString("name").ifEmpty { nm }
-                                                    personaText = j.optString("system_prompt")
-                                                    personaMsg = "已切到「$nm」，之后聊天就用这个"
-                                                } else {
-                                                    personaId = pid
-                                                    personaName = nm
-                                                    personaText = ""
-                                                    personaMsg = j.optString("error", "读取失败")
-                                                }
-                                            }
-                                        } catch (e: Exception) {
-                                            personaMsg = "切换失败：" + (e.message ?: e.javaClass.simpleName)
-                                        }
-                                        personaBusy = false
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = personaText,
                     onValueChange = { personaText = it },
@@ -6212,10 +6208,10 @@ private fun ProfilePanel(
                             scope.launch {
                                 try {
                                     val j = apiPersonaSet(
-                                        url, device, token, appModel.value, personaText, personaId
+                                        url, device, token, persona, personaText, persona
                                     )
                                     if (j.optBoolean("ok")) {
-                                        personaMsg = "已同步到服务器「$personaId」（${j.optInt("length")} 字）"
+                                        personaMsg = "已同步到服务器「$persona」（${j.optInt("length")} 字）"
                                         personaBusy = false
                                     } else {
                                         personaMsg = j.optString("error", "保存失败")
@@ -6229,6 +6225,155 @@ private fun ProfilePanel(
                         },
                         shape = RoundedCornerShape(22.dp)
                     ) { Text("保存") }
+                }
+            }
+        }
+    }
+
+    if (modelOpen) {
+        Dialog(onDismissRequest = { modelOpen = false }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF16202B))
+                    .padding(16.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "选择模型",
+                        color = TextColor,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "✕",
+                        color = FaintText,
+                        fontSize = 15.sp,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { modelOpen = false }
+                            .padding(6.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                if (modelLoading) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Accent,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("加载中…", color = FaintText, fontSize = 13.sp)
+                    }
+                }
+                if (modelError.isNotEmpty()) {
+                    Text(
+                        modelError,
+                        color = Color(0xFFFF9A94),
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = { modelReload++ },
+                        shape = RoundedCornerShape(22.dp)
+                    ) { Text("重试") }
+                }
+                if (!modelLoading && modelError.isEmpty()) {
+                    val curProvider = selectedProvider.ifEmpty { defaultProviderOf(persona) }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        modelList.forEach { opt ->
+                            val on = modelOptionMatches(opt, curProvider)
+                            val baseMod = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    when {
+                                        on -> Color(0xFF20364B)
+                                        opt.enabled -> Color(0xFF111A24)
+                                        else -> Color(0xFF141B23)
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    when {
+                                        on -> Accent
+                                        opt.enabled -> Color(0xFF233240)
+                                        else -> Color(0xFF1D2833)
+                                    },
+                                    RoundedCornerShape(12.dp)
+                                )
+                            val rowMod = if (opt.enabled) {
+                                baseMod.clickable {
+                                    setPersonaProvider(ctx, persona, opt.providerId, opt.label)
+                                    selectedProvider = opt.providerId
+                                    selectedLabel = opt.label
+                                    modelOpen = false
+                                }
+                            } else baseMod
+                            Row(
+                                rowMod.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        opt.label,
+                                        color = when {
+                                            !opt.enabled -> FaintText.copy(alpha = 0.6f)
+                                            on -> Accent
+                                            else -> TextColor
+                                        },
+                                        fontSize = 14.sp,
+                                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = listOf(opt.providerId, opt.model)
+                                        .filter { it.isNotEmpty() }
+                                        .distinct()
+                                        .joinToString(" / ")
+                                    if (sub.isNotEmpty() && sub != opt.label) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            sub,
+                                            color = FaintText.copy(alpha = if (opt.enabled) 1f else 0.6f),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (!opt.enabled) {
+                                    Text(
+                                        "未启用",
+                                        color = FaintText.copy(alpha = 0.7f),
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(start = 8.dp)
+                                    )
+                                }
+                                if (on) {
+                                    Text(
+                                        "✓",
+                                        color = Accent,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(start = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6574,18 +6719,152 @@ private fun ModelAvatar(model: String, size: Int, ring: Boolean = false) {
 
 @Composable
 private fun ModelsPanel(
+    url: String,
+    device: String,
+    token: String,
     onPick: (String) -> Unit,
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val ids = remember { mutableStateListOf<String>() }
+    var loaded by remember { mutableStateOf(false) }
     var counts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var bals by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var refresh by remember { mutableStateOf(0) }
+    var deleteMode by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        counts = withContext(Dispatchers.IO) {
-            MODELS.associate { it.first to ChatDb(ctx, it.first).count() }
-        }
-        bals = MODELS.associate { it.first to getBal(ctx, it.first) }
+        ids.clear()
+        ids.addAll(allPersonaIds(ctx))
+        loaded = true
     }
+    LaunchedEffect(loaded, ids.size, refresh) {
+        if (!loaded) return@LaunchedEffect
+        val snapshot = ids.toList()
+        counts = withContext(Dispatchers.IO) {
+            snapshot.associateWith { ChatDb(ctx, it).count() }
+        }
+    }
+
+    fun addPersona() {
+        if (busy) return
+        busy = true
+        scope.launch {
+            val cur = appModel.value
+            val existing = ids.toList()
+            var ts = System.currentTimeMillis()
+            var newId = "p_$ts"
+            while (newId in existing) {
+                ts++
+                newId = "p_$ts"
+            }
+            var n = 1
+            var newName = "新人格"
+            while (existing.any { botNameOf(ctx, it) == newName }) {
+                n++
+                newName = "新人格 $n"
+            }
+            var provId = ""
+            var provLabel = ""
+            try {
+                val j = apiModels(url, device, token)
+                if (j.optBoolean("ok", false)) {
+                    val first = parseModelOptions(j).firstOrNull { it.enabled }
+                    if (first != null) {
+                        provId = first.providerId
+                        provLabel = first.label
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            if (provId.isEmpty()) {
+                provId = getProviderId(ctx, cur)
+                provLabel = getProviderLabel(ctx, cur)
+            }
+            if (provId.isEmpty()) {
+                provId = defaultProviderOf(DEF_MODEL)
+                provLabel = provId
+            }
+            setBotName(ctx, newName, newId)
+            setBotSub(ctx, "", newId)
+            setBotAvatar(ctx, "", newId)
+            setPersonaProvider(ctx, newId, provId, provLabel)
+            addPersonaId(ctx, newId)
+            ids.add(newId)
+            refresh++
+            var ok = true
+            var err = ""
+            try {
+                val j = apiPersonaSet(
+                    url, device, token, newId,
+                    "你是一个友好的聊天助手，说话自然简洁。", newId
+                )
+                if (!j.optBoolean("ok", false)) {
+                    ok = false
+                    err = j.optString("error", "创建失败")
+                }
+            } catch (e: Exception) {
+                ok = false
+                err = e.message ?: e.javaClass.simpleName
+            }
+            if (ok) {
+                setModel(ctx, newId)
+            } else {
+                Toast.makeText(
+                    ctx,
+                    "服务器创建人格失败：$err（已保存在本地）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            busy = false
+        }
+    }
+
+    fun removePersona(id: String) {
+        if (busy) return
+        if (ids.size <= 1) {
+            Toast.makeText(ctx, "至少保留一个人格", Toast.LENGTH_SHORT).show()
+            return
+        }
+        busy = true
+        scope.launch {
+            var ok = true
+            var err = ""
+            try {
+                val j = apiPersonaDelete(url, device, token, id)
+                if (!j.optBoolean("ok", false)) {
+                    ok = false
+                    err = j.optString("error", "删除失败")
+                }
+            } catch (e: Exception) {
+                ok = false
+                err = e.message ?: e.javaClass.simpleName
+            }
+            if (!ok) {
+                Toast.makeText(ctx, "删除失败：$err", Toast.LENGTH_LONG).show()
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching { ChatDb(ctx, id).clearAll() }
+                }
+                val wasCurrent = appModel.value == id
+                clearPersonaLocal(ctx, id)
+                removePersonaId(ctx, id)
+                chatScrollMem.remove(id)
+                ids.remove(id)
+                pendingDelete = null
+                if (wasCurrent) {
+                    val next = allPersonaIds(ctx).firstOrNull() ?: DEF_MODEL
+                    setModel(ctx, next)
+                }
+                refresh++
+                Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
+            }
+            busy = false
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(BgColor).safeDrawingPadding()) {
         Row(
             Modifier
@@ -6595,13 +6874,21 @@ private fun ModelsPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "选择模型",
+                "切换人格",
                 color = TextColor,
                 fontWeight = FontWeight.Bold,
                 fontSize = 17.sp,
                 modifier = Modifier.weight(1f)
             )
-            TopBarSlot({ onBack() }) { BackIcon(Accent) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                TopBarSlot({ deleteMode = !deleteMode }) {
+                    TrashIcon(if (deleteMode) Color(0xFFE0596B) else Accent)
+                }
+                TopBarSlot({ onBack() }) { BackIcon(Accent) }
+            }
         }
 
         Column(
@@ -6610,7 +6897,7 @@ private fun ModelsPanel(
                 .verticalScroll(rememberScrollState())
                 .padding(18.dp)
         ) {
-            MODELS.forEach { (id, label) ->
+            ids.forEach { id ->
                 val on = appModel.value == id
                 Row(
                     Modifier
@@ -6622,7 +6909,7 @@ private fun ModelsPanel(
                             if (on) Accent else Color(0xFF233240),
                             RoundedCornerShape(14.dp)
                         )
-                        .clickable { onPick(id) }
+                        .clickable { if (!busy) onPick(id) }
                         .padding(horizontal = 14.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -6630,14 +6917,17 @@ private fun ModelsPanel(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            label,
+                            botNameOf(ctx, id),
                             color = if (on) Accent else TextColor,
                             fontSize = 15.sp,
-                            fontWeight = if (on) FontWeight.Bold else FontWeight.Normal
+                            fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(3.dp))
+                        val label = getProviderLabel(ctx, id).ifEmpty { "未选择模型" }
                         Text(
-                            "余额：" + (bals[id] ?: "").ifEmpty { "还没查过" },
+                            label,
                             color = FaintText,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -6650,16 +6940,127 @@ private fun ModelsPanel(
                         color = FaintText,
                         fontSize = 12.sp
                     )
+                    if (deleteMode) {
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE0596B))
+                                .clickable {
+                                    if (ids.size <= 1) {
+                                        Toast.makeText(ctx, "至少保留一个人格", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        pendingDelete = id
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "✕",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            Spacer(Modifier.height(4.dp))
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF111A24))
+                    .border(1.dp, Color(0xFF233240), RoundedCornerShape(14.dp))
+                    .clickable { addPersona() }
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Accent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "＋",
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "添加人格",
+                        color = TextColor,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        if (busy) "处理中…" else "新建一个人格",
+                        color = FaintText,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
             Text(
                 "切过去就是另一间屋子，这边的记录不会被带过去",
                 color = FaintText,
                 fontSize = 11.sp
             )
         }
+    }
+
+    val delId = pendingDelete
+    if (delId != null) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) pendingDelete = null },
+            containerColor = Color(0xFF16202B),
+            title = { Text("删除人格", color = TextColor, fontSize = 16.sp) },
+            text = {
+                Text(
+                    "确定删除「${botNameOf(ctx, delId)}」？删除会清空服务器上下文和本地聊天记录/思考，无法恢复。",
+                    color = TextColor,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = { removePersona(delId) }) {
+                    Text(if (busy) "删除中…" else "删除", color = Color(0xFFE0596B))
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { pendingDelete = null }) {
+                    Text("取消", color = FaintText)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TrashIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val sw = w * 0.09f
+        drawLine(color, Offset(w * 0.15f, h * 0.27f), Offset(w * 0.85f, h * 0.27f), sw, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.40f, h * 0.16f), Offset(w * 0.60f, h * 0.16f), sw, StrokeCap.Round)
+        val p = Path()
+        p.moveTo(w * 0.25f, h * 0.32f)
+        p.lineTo(w * 0.30f, h * 0.86f)
+        p.quadraticBezierTo(w * 0.30f, h * 0.92f, w * 0.36f, h * 0.92f)
+        p.lineTo(w * 0.64f, h * 0.92f)
+        p.quadraticBezierTo(w * 0.70f, h * 0.92f, w * 0.70f, h * 0.86f)
+        p.lineTo(w * 0.75f, h * 0.32f)
+        drawPath(p, color, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawLine(color, Offset(w * 0.42f, h * 0.43f), Offset(w * 0.42f, h * 0.77f), sw, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.58f, h * 0.43f), Offset(w * 0.58f, h * 0.77f), sw, StrokeCap.Round)
     }
 }
 

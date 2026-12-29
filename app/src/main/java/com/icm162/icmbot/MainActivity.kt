@@ -674,7 +674,8 @@ data class Msg(
     val failed: String? = null,
     val videoUrl: String? = null,
     val quoteImgs: String? = null,
-    val quoteVideo: String? = null
+    val quoteVideo: String? = null,
+    val cancelled: Boolean = false
 )
 
 private fun parseImages(raw: String?): List<String> {
@@ -704,7 +705,7 @@ private fun dbNameOf(model: String): String =
     if (model == DEF_MODEL) DB_NAME else "chat_$model.db"
 
 internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
-    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 5) {
+    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 6) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE msg(" +
@@ -718,7 +719,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                     "video_url TEXT," +
                     "failed TEXT," +
                     "quote_img TEXT," +
-                    "quote_video TEXT)"
+                    "quote_video TEXT," +
+                    "cancelled INTEGER NOT NULL DEFAULT 0)"
             )
             db.execSQL("CREATE INDEX idx_msg_ts ON msg(id)")
         }
@@ -732,6 +734,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                 db.execSQL("ALTER TABLE msg ADD COLUMN quote_img TEXT")
                 db.execSQL("ALTER TABLE msg ADD COLUMN quote_video TEXT")
             }
+            if (old < 6) db.execSQL("ALTER TABLE msg ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -752,6 +755,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             val iVideo = it.getColumnIndex("video_url")
             val iQImg = it.getColumnIndex("quote_img")
             val iQVid = it.getColumnIndex("quote_video")
+            val iCancel = it.getColumnIndex("cancelled")
             fun str(i: Int): String? = if (i >= 0 && !it.isNull(i)) it.getString(i) else null
             while (it.moveToNext()) {
                 out.add(
@@ -766,7 +770,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                         failed = str(iFail),
                         videoUrl = str(iVideo),
                         quoteImgs = str(iQImg),
-                        quoteVideo = str(iQVid)
+                        quoteVideo = str(iQVid),
+                        cancelled = iCancel >= 0 && it.getInt(iCancel) == 1
                     )
                 )
             }
@@ -782,7 +787,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         audioUrl: String? = null,
         videoUrl: String? = null,
         quoteImgs: String? = null,
-        quoteVideo: String? = null
+        quoteVideo: String? = null,
+        cancelled: Boolean = false
     ): Msg {
         val ts = System.currentTimeMillis()
         val v = ContentValues().apply {
@@ -795,11 +801,13 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             put("video_url", videoUrl)
             put("quote_img", quoteImgs)
             put("quote_video", quoteVideo)
+            put("cancelled", if (cancelled) 1 else 0)
         }
         val id = w.insert("msg", null, v)
         return Msg(
             role, text, imageUrl, starred, id, ts, audioUrl,
-            videoUrl = videoUrl, quoteImgs = quoteImgs, quoteVideo = quoteVideo
+            videoUrl = videoUrl, quoteImgs = quoteImgs, quoteVideo = quoteVideo,
+            cancelled = cancelled
         )
     }
 
@@ -1024,7 +1032,9 @@ data class PendingJob(
     val key: Int,
     val progress: Progress,
     val model: String = "deepseek",
-    val msgId: Long = 0
+    val msgId: Long = 0,
+    val jobId: String? = null,
+    val cancelling: Boolean = false
 )
 
 private fun imageToBase64(path: String): String? {
@@ -1304,6 +1314,100 @@ private suspend fun apiJob(
     POLL_HTTP.newCall(req).execute().use { resp ->
         val s = resp.body?.string() ?: ""
         if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} $s")
+        JSONObject(s)
+    }
+}
+
+private suspend fun apiJobCancel(
+    base: String,
+    device: String,
+    token: String,
+    jobId: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/job/" + jobId + "/cancel")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .post("{}".toRequestBody("application/json".toMediaType()))
+        .build()
+    HTTP.newCall(req).execute().use { resp ->
+        val s = resp.body?.string() ?: ""
+        if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} $s")
+        val json = JSONObject(s)
+        if (!json.optBoolean("ok", false)) throw RuntimeException(json.optString("error", "failed"))
+        json
+    }
+}
+
+// 服务器状态检查：连接/读取都等 20 秒，沿用同一个钉扎证书客户端
+private val CHECK_HTTP: OkHttpClient by lazy {
+    HTTP.newBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+}
+
+private class GatewayAuthException : Exception("网关拒绝访问")
+
+private fun checkErrorText(e: Exception): String {
+    val raw = e.message ?: ""
+    if (e is GatewayAuthException) return "网关拒绝访问"
+    if (raw.contains("HTTP 401") || raw.contains("HTTP 403")) return "网关拒绝访问"
+    if (e is java.net.SocketTimeoutException ||
+        raw.contains("timeout", true) || raw.contains("timed out", true)
+    ) return "连接超时"
+    return "连接失败：" + raw.ifEmpty { e.javaClass.simpleName }
+}
+
+private data class CheckItem(val id: String, val title: String, val kind: String)
+
+private suspend fun apiChecks(
+    base: String,
+    device: String,
+    token: String
+): List<CheckItem> = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/checks")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    CHECK_HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (r.code == 401 || r.code == 403) throw GatewayAuthException()
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        val json = JSONObject(s)
+        if (!json.optBoolean("ok", false)) throw RuntimeException(json.optString("error", "failed"))
+        val arr = json.optJSONArray("checks") ?: JSONArray()
+        val out = ArrayList<CheckItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isEmpty()) continue
+            out.add(CheckItem(id, o.optString("title").ifEmpty { id }, o.optString("kind", "shell")))
+        }
+        out
+    }
+}
+
+private suspend fun apiCheckRun(
+    base: String,
+    device: String,
+    token: String,
+    id: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val body = JSONObject().put("id", id).toString()
+        .toRequestBody("application/json".toMediaType())
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/checks/run")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .post(body)
+        .build()
+    CHECK_HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (r.code == 401 || r.code == 403) throw GatewayAuthException()
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
         JSONObject(s)
     }
 }
@@ -1705,10 +1809,13 @@ fun App() {
     var quoteImgs by remember { mutableStateOf<List<String>>(emptyList()) }
     var quoteVideo by remember { mutableStateOf<String?>(null) }
     val pending = remember { mutableStateListOf<PendingJob>() }
+    val jobHandles = remember { mutableMapOf<Int, Job>() }
+    val cancelFinishers = remember { mutableMapOf<Int, suspend () -> Unit>() }
     var nextJobKey by remember { mutableStateOf(1) }
     var showSettings by remember { mutableStateOf(token.isEmpty() || getFp(ctx).isEmpty()) }
     var showSearch by remember { mutableStateOf(false) }
     var showStars by remember { mutableStateOf(false) }
+    var showStatus by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
     var showModels by remember { mutableStateOf(false) }
     var bottomTick by remember { mutableStateOf(0) }
@@ -1849,6 +1956,7 @@ fun App() {
     BackHandler(enabled = showSettings && token.isNotEmpty()) { showSettings = false }
     BackHandler(enabled = showSearch) { showSearch = false }
     BackHandler(enabled = showStars) { showStars = false }
+    BackHandler(enabled = showStatus) { showStatus = false }
     BackHandler(enabled = showProfile) { showProfile = false }
     BackHandler(enabled = showModels) { showModels = false }
 
@@ -2072,6 +2180,16 @@ fun App() {
         return
     }
 
+    if (showStatus) {
+        ServerStatusPanel(
+            url = url,
+            device = device,
+            token = token,
+            onBack = { showStatus = false }
+        )
+        return
+    }
+
     // 起一个发送任务：成功就把回复插进来，失败就挂在那条用户消息上，气泡旁边出感叹号
     fun startSend(dbNow: ChatDb, sendModel: String, userMsg: Msg) {
         val t = userMsg.text
@@ -2094,7 +2212,14 @@ fun App() {
             }
             scope.launch(Dispatchers.IO) { dbNow.setFailed(userMsg.id, err) }
         }
-        scope.launch {
+        val pushCancelled: suspend () -> Unit = {
+            val cm = withContext(Dispatchers.IO) {
+                dbNow.insert("bot", "已中断", cancelled = true)
+            }
+            pushMsg(cm)
+        }
+        cancelFinishers[key] = pushCancelled
+        val handle = scope.launch {
             try {
                 val b64s = if (imgs.isEmpty()) emptyList() else withContext(Dispatchers.IO) {
                     imgs.mapNotNull { imageToBase64(it) }
@@ -2129,7 +2254,12 @@ fun App() {
                         }
                     }
                 }
+                val setJobId: (String) -> Unit = { id ->
+                    val i = pending.indexOfFirst { it.key == key }
+                    if (i >= 0) pending[i] = pending[i].copy(jobId = id)
+                }
                 var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
+                setJobId(jobId)
                 var resubmit = 0
                 var waitMs = 1200L
                 while (true) {
@@ -2149,6 +2279,7 @@ fun App() {
                             if (raw.contains("HTTP 404") && resubmit < 2) {
                                 resubmit++
                                 jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, quoteImgs = qB64s, quoteVideo = qVid) }
+                                setJobId(jobId)
                             } else if (!netRetryable(e) || retryN >= NET_RETRY_MAX) {
                                 throw e
                             } else {
@@ -2184,6 +2315,10 @@ fun App() {
                     }
                     if (st == "error") {
                         val err = jj.optString("error")
+                        if (err == "cancelled") {
+                            pushCancelled()
+                            break
+                        }
                         throw RuntimeException(
                             when (err) {
                                 "timeout" -> "等太久了，模型那边没回"
@@ -2210,6 +2345,58 @@ fun App() {
                 )
             } finally {
                 pending.removeAll { it.key == key }
+                jobHandles.remove(key)
+                cancelFinishers.remove(key)
+            }
+        }
+        jobHandles[key] = handle
+        if (pending.none { it.key == key }) {
+            jobHandles.remove(key)
+            cancelFinishers.remove(key)
+        }
+    }
+
+    // 长按思考气泡点“中断”：通知网关取消，成功后停掉这一轮轮询，留一条灰色“已中断”
+    val cancelJob: (Int) -> Unit = { key ->
+        val item = pending.firstOrNull { it.key == key }
+        val jid = item?.jobId
+        if (item != null && jid != null && !item.cancelling) {
+            val idx0 = pending.indexOf(item)
+            if (idx0 >= 0) pending[idx0] = item.copy(cancelling = true)
+            val onCancelled = cancelFinishers[key]
+            scope.launch {
+                var ok = false
+                var n = 0
+                while (true) {
+                    try {
+                        apiJobCancel(url, device, token, jid)
+                        ok = true
+                        break
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!netRetryable(e) || n >= NET_RETRY_MAX) break
+                        n++
+                        val i = pending.indexOfFirst { it.key == key }
+                        if (i >= 0) pending[i] = pending[i].copy(
+                            progress = pending[i].progress.copy(stage = "正在中断 $n/$NET_RETRY_MAX")
+                        )
+                        delay(NET_RETRY_GAP)
+                    }
+                }
+                if (ok) {
+                    val still = pending.any { it.key == key }
+                    jobHandles.remove(key)?.cancel()
+                    pending.removeAll { it.key == key }
+                    cancelFinishers.remove(key)
+                    if (still && onCancelled != null) {
+                        runCatching { onCancelled() }
+                    }
+                } else {
+                    val i = pending.indexOfFirst { it.key == key }
+                    if (i >= 0) pending[i] = pending[i].copy(cancelling = false)
+                    Toast.makeText(ctx, "中断失败", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -2276,6 +2463,7 @@ fun App() {
             ) {
                 TopBarAction("★", Accent, 24) { showStars = true }
                 TopBarSlot({ showSearch = true }) { SearchIcon(Accent) }
+                TopBarSlot({ showStatus = true }) { LinkGlyph(Accent) }
                 TopBarSlot({ showSettings = true }) { GearIcon(Accent) }
             }
         }
@@ -2354,8 +2542,8 @@ fun App() {
                             }
                         )
                     }
-                    itemsIndexed(pending.filter { it.model == model }, key = { _, it -> "p${it.key}" }) { _, it ->
-                        TypingBubble(it.progress)
+                    itemsIndexed(pending.filter { it.model == model }, key = { _, it -> "p${it.key}" }) { _, job ->
+                        TypingBubble(job.progress, job.jobId, job.cancelling) { cancelJob(job.key) }
                     }
                 }
             }
@@ -3026,6 +3214,34 @@ fun GearIcon(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun LinkGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val sw = w * 0.1f
+        val linkW = w * 0.50f
+        val linkH = h * 0.38f
+        val rad = CornerRadius(linkH / 2f, linkH / 2f)
+        withTransform({ rotate(-45f, Offset(w / 2f, h / 2f)) }) {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.06f, (h - linkH) / 2f),
+                size = Size(linkW, linkH),
+                cornerRadius = rad,
+                style = Stroke(width = sw)
+            )
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.44f, (h - linkH) / 2f),
+                size = Size(linkW, linkH),
+                cornerRadius = rad,
+                style = Stroke(width = sw)
+            )
+        }
+    }
+}
+
+@Composable
 private fun TopBarSlot(onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(
         Modifier
@@ -3232,10 +3448,11 @@ fun Bubble(
                 .padding(horizontal = 13.dp, vertical = 9.dp)
         ) {
             if (m.text.isNotEmpty()) {
+                val textColor = if (m.cancelled) Color(0xFF7C8796) else TextColor
                 if (selecting) {
-                    SelectableText(m.text, TextColor, fontSize) { selecting = false }
+                    SelectableText(m.text, textColor, fontSize) { selecting = false }
                 } else {
-                    MdText(m.text, TextColor, fontSize)
+                    MdText(m.text, textColor, fontSize)
                 }
             }
             val au = m.audioUrl
@@ -3353,7 +3570,13 @@ fun MsgMenu(starred: Boolean, onToggle: () -> Unit, onQuote: () -> Unit) {
 }
 
 @Composable
-fun TypingBubble(p: Progress?) {
+fun TypingBubble(
+    p: Progress?,
+    jobId: String? = null,
+    cancelling: Boolean = false,
+    onCancel: () -> Unit = {}
+) {
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 3.dp),
         horizontalArrangement = Arrangement.Start
@@ -3364,10 +3587,19 @@ fun TypingBubble(p: Progress?) {
             Modifier
                 .clip(RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp))
                 .background(BotBubble)
+                .pointerInput(jobId, cancelling) {
+                    if (jobId == null || cancelling) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (awaitLongPressOrCancellation(down.id) != null) menuOpen = true
+                    }
+                }
                 .padding(horizontal = 14.dp, vertical = 9.dp)
         ) {
             Text("…", color = FaintText)
-            if (p != null && p.stage.isNotEmpty()) {
+            if (cancelling) {
+                Text("正在中断…", color = FaintText, fontSize = 11.sp)
+            } else if (p != null && p.stage.isNotEmpty()) {
                 val stuck = p.idle >= 45
                 Text(
                     buildString {
@@ -3383,6 +3615,27 @@ fun TypingBubble(p: Progress?) {
                     },
                     color = if (stuck) Color(0xFFD8A24A) else FaintText,
                     fontSize = 11.sp
+                )
+            }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                properties = PopupProperties(focusable = false),
+                shape = RoundedCornerShape(14.dp),
+                containerColor = Color(0xFF1B2430),
+                tonalElevation = 0.dp,
+                shadowElevation = 10.dp,
+                border = BorderStroke(1.dp, Color(0xFF2E3A48))
+            ) {
+                BackHandler(enabled = menuOpen) { menuOpen = false }
+                DropdownMenuItem(
+                    text = { Text("中断", color = Color(0xFFE5534B), fontSize = 14.sp) },
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    modifier = Modifier.height(44.dp),
+                    onClick = {
+                        menuOpen = false
+                        onCancel()
+                    }
                 )
             }
         }
@@ -6435,6 +6688,219 @@ private fun StarsPanel(
                     Spacer(Modifier.height(3.dp))
                     MdText(m.text.ifEmpty { "[图片]" }, TextColor, 14f)
                 }
+            }
+        }
+    }
+}
+
+private data class StatusRow(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val state: String,
+    val detail: String = ""
+)
+
+private fun truncCheckDetail(s: String, max: Int = 240): String {
+    val t = s.trim()
+    if (t.length <= max) return t
+    return "…" + t.takeLast(max)
+}
+
+@Composable
+private fun ServerStatusPanel(
+    url: String,
+    device: String,
+    token: String,
+    onBack: () -> Unit
+) {
+    var rows by remember { mutableStateOf<List<StatusRow>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var tick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(tick) {
+        busy = true
+        error = null
+        rows = emptyList()
+        try {
+            // 每次刷新都重新拿列表，服务端改 checks.json 即时生效
+            val checks = apiChecks(url, device, token)
+            rows = checks.map { c ->
+                if (c.kind == "client") StatusRow(c.id, c.title, c.kind, "ok", "服务器连通")
+                else StatusRow(c.id, c.title, c.kind, "pending")
+            }
+            for (c in checks) {
+                if (c.kind == "client") continue
+                rows = rows.map { if (it.id == c.id) it.copy(state = "running", detail = "") else it }
+                val res = try {
+                    Result.success(apiCheckRun(url, device, token, c.id))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure<JSONObject>(e)
+                }
+                val row = res.fold(
+                    onSuccess = { j ->
+                        val ok = j.optBoolean("success", false)
+                        val err = j.optString("error")
+                        val out = j.optString("output")
+                        if (ok) StatusRow(c.id, c.title, c.kind, "ok")
+                        else StatusRow(
+                            c.id, c.title, c.kind, "fail",
+                            truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
+                        )
+                    },
+                    onFailure = { e ->
+                        StatusRow(c.id, c.title, c.kind, "fail", checkErrorText(e))
+                    }
+                )
+                rows = rows.map { if (it.id == c.id) row else it }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = checkErrorText(e)
+        } finally {
+            busy = false
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(BgColor).safeDrawingPadding()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(BarColor)
+                .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "服务器状态",
+                color = TextColor,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { if (!busy) tick++ }, enabled = !busy) {
+                Text("刷新", color = if (busy) FaintText else Accent)
+            }
+            TextButton(onClick = onBack) {
+                Text("返回", color = Accent)
+            }
+        }
+
+        val err = error
+        if (err != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFE5534B).copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("✗", color = Color(0xFFE5534B), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(err, color = Color(0xFFE5534B), fontSize = 14.sp)
+            }
+            return@Column
+        }
+
+        if (rows.isEmpty()) {
+            if (busy) {
+                Row(
+                    Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = Accent,
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("检查中…", color = FaintText, fontSize = 13.sp)
+                }
+            } else {
+                Text(
+                    "没有检查项。",
+                    color = FaintText,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(18.dp)
+                )
+            }
+            return@Column
+        }
+
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(rows, key = { it.id }) { r -> StatusRowView(r) }
+        }
+    }
+}
+
+@Composable
+private fun StatusRowView(r: StatusRow) {
+    val okColor = Color(0xFF3FB950)
+    val failColor = Color(0xFFE5534B)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(BotBubble)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(
+                    when (r.state) {
+                        "ok" -> okColor.copy(alpha = 0.18f)
+                        "fail" -> failColor.copy(alpha = 0.18f)
+                        else -> Color(0xFF2A3644)
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            when (r.state) {
+                "ok" -> Text("✓", color = okColor, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                "fail" -> Text("✗", color = failColor, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                "running" -> CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = Accent,
+                    strokeWidth = 2.dp
+                )
+                else -> Text("…", color = FaintText, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(r.title, color = TextColor, fontSize = 14.sp)
+            val statusText = when (r.state) {
+                "ok" -> "成功"
+                "fail" -> "失败"
+                "running" -> "检查中…"
+                else -> "等待检查"
+            }
+            val statusColor = when (r.state) {
+                "ok" -> okColor
+                "fail" -> failColor
+                else -> FaintText
+            }
+            Text(statusText, color = statusColor, fontSize = 11.sp)
+            if (r.detail.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(r.detail, color = FaintText, fontSize = 11.sp, lineHeight = 15.sp)
             }
         }
     }

@@ -3532,7 +3532,7 @@ fun Bubble(
             if (m.hasThinking) {
                 val tText = m.thinking
                 if (!tText.isNullOrEmpty()) {
-                    val tSize = (fontSize - 4f).coerceAtLeast(9f)
+                    val tSize = (fontSize - 6f).coerceAtLeast(7f)
                     Text(
                         if (thinkOpen) "折叠思考" else "展开思考",
                         color = Accent,
@@ -3729,7 +3729,7 @@ fun TypingBubble(
             val thinking = p?.thinking.orEmpty()
             if (thinking.isNotEmpty()) {
                 var expanded by remember(jobId) { mutableStateOf(false) }
-                val tSize = (fontSize - 4f).coerceAtLeast(9f)
+                val tSize = (fontSize - 6f).coerceAtLeast(7f)
                 val tLine = tSize * 1.35f
                 val scroll = rememberScrollState()
                 val collapsedH = with(LocalDensity.current) { (tLine * 6f).sp.toDp() }

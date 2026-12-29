@@ -119,6 +119,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -1374,7 +1375,7 @@ data class MenuItem(
 )
 
 // App 自己支持的能力；菜单项要求的 ops 不全在这张表里就置灰
-private val APP_MENU_OPS = setOf("send_text", "pick_image", "clipboard_xhs")
+private val APP_MENU_OPS = setOf("send_text", "pick_image", "clipboard_xhs", "kc_logs")
 
 private fun menuSupported(m: MenuItem): Boolean {
     if (m.ops.any { it !in APP_MENU_OPS }) return false
@@ -1426,6 +1427,76 @@ private suspend fun apiMenu(
         val s = r.body?.string() ?: ""
         if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
         parseMenu(JSONObject(s), base)
+    }
+}
+
+private data class KcLogItem(
+    val name: String,
+    val title: String,
+    val time: String,
+    val status: String
+)
+
+private suspend fun apiKcLogs(
+    base: String,
+    device: String,
+    token: String
+): List<KcLogItem> = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/kc_logs")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        val j = JSONObject(s)
+        if (!j.optBoolean("ok", true)) {
+            throw RuntimeException(j.optString("error").ifEmpty { "请求失败" })
+        }
+        val arr = j.optJSONArray("items") ?: JSONArray()
+        val out = ArrayList<KcLogItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name").trim()
+            if (name.isEmpty()) continue
+            out.add(
+                KcLogItem(
+                    name = name,
+                    title = o.optString("title").trim().ifEmpty { name },
+                    time = o.optString("time").trim(),
+                    status = o.optString("status").trim()
+                )
+            )
+        }
+        out.sortedByDescending { it.time }
+    }
+}
+
+private suspend fun apiKcCheck(
+    base: String,
+    device: String,
+    token: String,
+    log: String
+): String = withContext(Dispatchers.IO) {
+    val enc = java.net.URLEncoder.encode(log, "UTF-8").replace("+", "%20")
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/kc_check?log=" + enc + "&explain=1")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        val j = JSONObject(s)
+        if (!j.optBoolean("ok", true)) {
+            throw RuntimeException(
+                j.optString("error").ifEmpty { j.optString("text").ifEmpty { "请求失败" } }
+            )
+        }
+        j.optString("text")
     }
 }
 
@@ -2224,6 +2295,24 @@ fun App() {
 
         // 输入区
         var toolOpen by remember { mutableStateOf(false) }
+        val clipboard = LocalClipboardManager.current
+        var kcPickOpen by remember { mutableStateOf(false) }
+        var kcBusy by remember { mutableStateOf(false) }
+        var kcItems by remember { mutableStateOf<List<KcLogItem>?>(null) }
+        var kcPickError by remember { mutableStateOf("") }
+        var kcResultTitle by remember { mutableStateOf("") }
+        var kcResultText by remember { mutableStateOf<String?>(null) }
+        var kcResultBusy by remember { mutableStateOf(false) }
+        fun loadKcLogs() {
+            kcBusy = true
+            kcPickError = ""
+            scope.launch {
+                runCatching { apiKcLogs(url, device, token) }
+                    .onSuccess { kcItems = it }
+                    .onFailure { kcPickError = it.message ?: "请求失败" }
+                kcBusy = false
+            }
+        }
         fun submitMsg(rawInput: String, localImgs: List<String>, clearInput: Boolean) {
             val raw = rawInput.trim()
             if (raw.isEmpty() && localImgs.isEmpty()) return
@@ -2385,6 +2474,13 @@ fun App() {
                                             if (!menuSupported(m)) {
                                                 Toast.makeText(ctx, "请升级最新App", Toast.LENGTH_SHORT).show()
                                             } else when {
+                                                m.action == "kc_logs" || m.id == "kc" -> {
+                                                    toolOpen = false
+                                                    kcResultTitle = ""
+                                                    kcResultText = null
+                                                    kcPickOpen = true
+                                                    loadKcLogs()
+                                                }
                                                 m.action == "pick_image" -> {
                                                     toolOpen = false
                                                     pickLauncher.launch(
@@ -2527,6 +2623,142 @@ fun App() {
                 Text("发送", fontSize = fontSize.sp, maxLines = 1, softWrap = false)
             }
             }
+        }
+        if (kcPickOpen) {
+            AlertDialog(
+                onDismissRequest = { kcPickOpen = false },
+                containerColor = Color(0xFF16202B),
+                title = { Text("选择 kc 日志", color = TextColor, fontSize = 16.sp) },
+                text = {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (kcBusy) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = Accent,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("加载中…", color = FaintText, fontSize = 13.sp)
+                            }
+                        }
+                        if (kcPickError.isNotEmpty()) {
+                            Text(
+                                "加载失败：" + kcPickError,
+                                color = Color(0xFFFF9A94),
+                                fontSize = 13.sp
+                            )
+                        }
+                        val items = kcItems.orEmpty().take(10)
+                        if (!kcBusy && kcPickError.isEmpty() && items.isEmpty()) {
+                            Text("没有 kc 日志", color = FaintText, fontSize = 13.sp)
+                        }
+                        items.forEach { item ->
+                            val statusLabel = when (item.status) {
+                                "done" -> "完成"
+                                "running" -> "运行中"
+                                else -> item.status
+                            }
+                            val line = listOf(item.time, item.title, statusLabel)
+                                .filter { it.isNotEmpty() }
+                                .joinToString(" · ")
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !kcResultBusy) {
+                                        kcPickOpen = false
+                                        kcResultTitle = item.title
+                                        kcResultText = null
+                                        kcResultBusy = true
+                                        scope.launch {
+                                            runCatching { apiKcCheck(url, device, token, item.name) }
+                                                .onSuccess { t -> kcResultText = t }
+                                                .onFailure { e ->
+                                                    kcResultText = "失败：" + (e.message ?: "请求失败")
+                                                }
+                                            kcResultBusy = false
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 9.dp)
+                            ) {
+                                Text(line, color = TextColor, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { loadKcLogs() }, enabled = !kcBusy) {
+                        Text("刷新", color = Accent)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { kcPickOpen = false }) {
+                        Text("取消", color = FaintText)
+                    }
+                }
+            )
+        }
+        if (kcResultBusy || kcResultText != null) {
+            val curText = kcResultText.orEmpty()
+            val failed = curText.startsWith("失败：")
+            AlertDialog(
+                onDismissRequest = { if (!kcResultBusy) kcResultText = null },
+                containerColor = Color(0xFF16202B),
+                title = {
+                    Text(
+                        if (kcResultTitle.isNotEmpty()) "kc 检查 · " + kcResultTitle else "kc 检查",
+                        color = TextColor,
+                        fontSize = 16.sp
+                    )
+                },
+                text = {
+                    if (kcResultBusy) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = Accent,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("检查中…", color = FaintText, fontSize = 13.sp)
+                        }
+                    } else {
+                        SelectionContainer {
+                            Text(
+                                curText,
+                                color = if (failed) Color(0xFFFF9A94) else TextColor,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 420.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { kcResultText = null },
+                        enabled = !kcResultBusy
+                    ) {
+                        Text("关闭", color = Accent)
+                    }
+                },
+                dismissButton = {
+                    if (!kcResultBusy && curText.isNotEmpty()) {
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(curText)) }) {
+                            Text("复制", color = FaintText)
+                        }
+                    }
+                }
+            )
         }
     }
 }

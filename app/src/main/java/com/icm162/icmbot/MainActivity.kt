@@ -1639,6 +1639,7 @@ private suspend fun apiHealth(base: String): String = withContext(Dispatchers.IO
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         APP_CTX = applicationContext
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -4274,7 +4275,10 @@ fun VideoBar(url: String) {
         DisposableEffect(url) {
             onDispose {
                 runCatching { player.release() }
-                act?.requestedOrientation = origOri
+                act?.requestedOrientation =
+                    if (origOri == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else origOri
             }
         }
         LaunchedEffect(url) {

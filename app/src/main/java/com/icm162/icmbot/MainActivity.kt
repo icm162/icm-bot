@@ -199,6 +199,9 @@ import kotlin.math.sin
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.drawText
@@ -847,8 +850,14 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         )
     }
 
-    fun thinkBytes(): Long {
-        w.rawQuery("SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM think", null).use {
+    fun thinkBytes(beforeTs: Long? = null): Long {
+        val sql = if (beforeTs == null) {
+            "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM think"
+        } else {
+            "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM think WHERE ts < ?"
+        }
+        val args = if (beforeTs == null) null else arrayOf(beforeTs.toString())
+        w.rawQuery(sql, args).use {
             return if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L
         }
     }
@@ -3529,9 +3538,11 @@ fun Bubble(
                         color = Accent,
                         fontSize = 12.sp,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF121922))
+                            .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
                             .clickable { thinkOpen = !thinkOpen }
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                     if (thinkOpen) {
                         Box(
@@ -4942,6 +4953,51 @@ fun ImageThumb(url: String, imageLoader: ImageLoader, onRemove: () -> Unit) {
 }
 
 @Composable
+private fun EyeToggleIcon(hidden: Boolean, onToggle: () -> Unit) {
+    Box(
+        Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable { onToggle() },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(20.dp)) {
+            val w = size.width
+            val h = size.height
+            val sw = w * 0.09f
+            val p = Path()
+            if (hidden) {
+                p.moveTo(w * 0.12f, h * 0.36f)
+                p.quadraticBezierTo(w * 0.5f, h * 0.74f, w * 0.88f, h * 0.36f)
+                drawPath(
+                    p,
+                    Accent,
+                    style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+                drawLine(
+                    Accent,
+                    Offset(w * 0.16f, h * 0.80f),
+                    Offset(w * 0.84f, h * 0.20f),
+                    sw * 1.1f,
+                    StrokeCap.Round
+                )
+            } else {
+                p.moveTo(w * 0.06f, h * 0.5f)
+                p.quadraticBezierTo(w * 0.5f, h * 0.10f, w * 0.94f, h * 0.5f)
+                p.quadraticBezierTo(w * 0.5f, h * 0.90f, w * 0.06f, h * 0.5f)
+                p.close()
+                drawPath(
+                    p,
+                    Accent,
+                    style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+                drawCircle(Accent, radius = w * 0.14f, center = Offset(w * 0.5f, h * 0.5f))
+            }
+        }
+    }
+}
+
+@Composable
 fun SettingsPanel(
     url0: String,
     dev0: String,
@@ -4962,6 +5018,8 @@ fun SettingsPanel(
     var dev by remember { mutableStateOf(dev0) }
     var tok by remember { mutableStateOf(tok0) }
     var fpv by remember { mutableStateOf(fp0) }
+    var tokHidden by remember { mutableStateOf(true) }
+    var fpHidden by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("") }
     var picker by remember { mutableStateOf(0) }
     var exportOpen by remember { mutableStateOf(false) }
@@ -4969,13 +5027,56 @@ fun SettingsPanel(
     val fonts = remember { systemFontFamilies() }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val density = LocalDensity.current
+    val scroll = rememberScrollState()
+    val panelCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val exportHeaderRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val exportContentRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val thinkHeaderRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val thinkContentRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val updHeaderRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val updContentRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
 
-    Column(
+    suspend fun revealExpanded(
+        headerRef: Array<LayoutCoordinates?>,
+        contentRef: Array<LayoutCoordinates?>
+    ) {
+        var attempts = 0
+        while ((headerRef[0] == null || contentRef[0] == null) && attempts < 12) {
+            withFrameNanos { }
+            attempts++
+        }
+        val p = panelCoordsRef[0] ?: return
+        val h = headerRef[0] ?: return
+        val c = contentRef[0] ?: return
+        val panelTop = p.positionInRoot().y
+        val vh = p.size.height.toFloat()
+        val margin = with(density) { 12.dp.toPx() }
+        val headerTop = h.positionInRoot().y - panelTop
+        val contentBottom = c.positionInRoot().y - panelTop + c.size.height
+        val total = contentBottom - headerTop
+        val delta = if (total <= vh - margin * 2f) {
+            maxOf(0f, contentBottom - (vh - margin))
+        } else {
+            headerTop - margin
+        }
+        if (delta != 0f) {
+            val target = (scroll.value + delta).toInt().coerceIn(0, scroll.maxValue)
+            scroll.animateScrollTo(target)
+        }
+    }
+
+    Box(
         Modifier
             .fillMaxSize()
             .background(BgColor)
             .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
+            .onGloballyPositioned { panelCoordsRef[0] = it }
+    ) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
             .padding(20.dp)
     ) {
         Text(
@@ -5012,8 +5113,12 @@ fun SettingsPanel(
             value = tok,
             onValueChange = { tok = it },
             textStyle = TextStyle(fontFamily = LocalChatFont.current),
-            visualTransformation = LatinTrans(LocalLatinFam.current),
+            visualTransformation = if (tokHidden) PasswordVisualTransformation()
+            else LatinTrans(LocalLatinFam.current),
             label = { Text("Token") },
+            trailingIcon = {
+                EyeToggleIcon(hidden = tokHidden, onToggle = { tokHidden = !tokHidden })
+            },
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth()
         )
@@ -5022,8 +5127,12 @@ fun SettingsPanel(
             value = fpv,
             onValueChange = { fpv = it },
             textStyle = TextStyle(fontFamily = LocalChatFont.current),
-            visualTransformation = LatinTrans(LocalLatinFam.current),
+            visualTransformation = if (fpHidden) PasswordVisualTransformation()
+            else LatinTrans(LocalLatinFam.current),
             label = { Text("证书指纹（SHA-256）") },
+            trailingIcon = {
+                EyeToggleIcon(hidden = fpHidden, onToggle = { fpHidden = !fpHidden })
+            },
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth()
         )
@@ -5092,7 +5201,15 @@ fun SettingsPanel(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF111A24))
-                .clickable { exportOpen = !exportOpen }
+                .onGloballyPositioned { exportHeaderRef[0] = it }
+                .clickable {
+                    val willOpen = !exportOpen
+                    exportOpen = willOpen
+                    if (willOpen) {
+                        exportContentRef[0] = null
+                        scope.launch { revealExpanded(exportHeaderRef, exportContentRef) }
+                    }
+                }
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -5105,6 +5222,7 @@ fun SettingsPanel(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { exportContentRef[0] = it }
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF111A24))
             ) {
@@ -5152,10 +5270,29 @@ fun SettingsPanel(
 
         var thinkOpen by remember { mutableStateOf(false) }
         var thinkBytesText by remember { mutableStateOf("读取中…") }
+        var thinkSizes by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
         var thinkReload by remember { mutableStateOf(0) }
+        val thinkRanges = remember {
+            listOf("所有" to 0L, "一天前" to 1L, "三天前" to 3L, "七天前" to 7L)
+        }
         LaunchedEffect(thinkReload) {
             thinkBytesText = withContext(Dispatchers.IO) {
                 fmtBytes(ChatDb(ctx, appModel.value).thinkBytes())
+            }
+        }
+        LaunchedEffect(thinkOpen, thinkReload) {
+            if (!thinkOpen) {
+                thinkSizes = emptyMap()
+                return@LaunchedEffect
+            }
+            thinkSizes = withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                val db = ChatDb(ctx, appModel.value)
+                thinkRanges.associate { (_, days) ->
+                    val cutoff = if (days <= 0L) null
+                        else now - days * 24L * 60L * 60L * 1000L
+                    days to db.thinkBytes(cutoff)
+                }
             }
         }
         Row(
@@ -5176,7 +5313,15 @@ fun SettingsPanel(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF111A24))
-                .clickable { thinkOpen = !thinkOpen }
+                .onGloballyPositioned { thinkHeaderRef[0] = it }
+                .clickable {
+                    val willOpen = !thinkOpen
+                    thinkOpen = willOpen
+                    if (willOpen) {
+                        thinkContentRef[0] = null
+                        scope.launch { revealExpanded(thinkHeaderRef, thinkContentRef) }
+                    }
+                }
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -5189,15 +5334,11 @@ fun SettingsPanel(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { thinkContentRef[0] = it }
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF111A24))
             ) {
-                listOf(
-                    "所有" to 0L,
-                    "一天前" to 1L,
-                    "三天前" to 3L,
-                    "七天前" to 7L
-                ).forEach { (label, days) ->
+                thinkRanges.forEach { (label, days) ->
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -5217,6 +5358,13 @@ fun SettingsPanel(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(label, color = TextColor, fontSize = 14.sp)
+                        Spacer(Modifier.weight(1f))
+                        val sz = thinkSizes[days]
+                        Text(
+                            if (sz == null) "…" else fmtBytes(sz),
+                            color = Accent,
+                            fontSize = 13.sp
+                        )
                     }
                 }
             }
@@ -5288,7 +5436,17 @@ fun SettingsPanel(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF111A24))
-                .clickable(enabled = !updBusy) { updOpen = !updOpen }
+                .onGloballyPositioned { updHeaderRef[0] = it }
+                .clickable(enabled = !updBusy) {
+                    if (!updBusy) {
+                        val willOpen = !updOpen
+                        updOpen = willOpen
+                        if (willOpen) {
+                            updContentRef[0] = null
+                            scope.launch { revealExpanded(updHeaderRef, updContentRef) }
+                        }
+                    }
+                }
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -5318,6 +5476,7 @@ fun SettingsPanel(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { updContentRef[0] = it }
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF111A24))
             ) {
@@ -5417,6 +5576,7 @@ fun SettingsPanel(
             Spacer(Modifier.height(12.dp))
             Text(status, color = FaintText, fontSize = 13.sp)
         }
+    }
     }
 
     if (picker != 0) {
@@ -6952,51 +7112,68 @@ private fun ServerStatusPanel(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var tick by remember { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+    var running by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val spin = rememberInfiniteTransition()
+    val spinAngle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "checkSpin"
+    )
 
     LaunchedEffect(tick) {
         busy = true
         error = null
         rows = emptyList()
+        running = emptySet()
         try {
-            // 每次刷新都重新拿列表，服务端改 checks.json 即时生效
+            // 每次刷新只重新拿列表，不自动执行检查
             val checks = apiChecks(url, device, token)
-            rows = checks.map { c ->
-                if (c.kind == "client") StatusRow(c.id, c.title, c.kind, "ok", "服务器连通")
-                else StatusRow(c.id, c.title, c.kind, "pending")
-            }
-            for (c in checks) {
-                if (c.kind == "client") continue
-                rows = rows.map { if (it.id == c.id) it.copy(state = "running", detail = "") else it }
-                val res = try {
-                    Result.success(apiCheckRun(url, device, token, c.id))
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Result.failure<JSONObject>(e)
-                }
-                val row = res.fold(
-                    onSuccess = { j ->
-                        val ok = j.optBoolean("success", false)
-                        val err = j.optString("error")
-                        val out = j.optString("output")
-                        if (ok) StatusRow(c.id, c.title, c.kind, "ok")
-                        else StatusRow(
-                            c.id, c.title, c.kind, "fail",
-                            truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
-                        )
-                    },
-                    onFailure = { e ->
-                        StatusRow(c.id, c.title, c.kind, "fail", checkErrorText(e))
-                    }
-                )
-                rows = rows.map { if (it.id == c.id) row else it }
-            }
+            rows = checks.map { c -> StatusRow(c.id, c.title, c.kind, "pending") }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             error = checkErrorText(e)
         } finally {
             busy = false
+        }
+    }
+
+    val runOne: (StatusRow) -> Unit = { r ->
+        if (r.id !in running) {
+            running = running + r.id
+            rows = rows.map { if (it.id == r.id) it.copy(state = "running", detail = "") else it }
+            scope.launch {
+                val row = if (r.kind == "client") {
+                    try {
+                        apiChecks(url, device, token)
+                        StatusRow(r.id, r.title, r.kind, "ok", "服务器连通")
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
+                    }
+                } else {
+                    try {
+                        val j = apiCheckRun(url, device, token, r.id)
+                        val ok = j.optBoolean("success", false)
+                        val err = j.optString("error")
+                        val out = j.optString("output")
+                        if (ok) StatusRow(r.id, r.title, r.kind, "ok")
+                        else StatusRow(
+                            r.id, r.title, r.kind, "fail",
+                            truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
+                        )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
+                    }
+                }
+                rows = rows.map { if (it.id == r.id) row else it }
+                running = running - r.id
+            }
         }
     }
 
@@ -7076,13 +7253,25 @@ private fun ServerStatusPanel(
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(rows, key = { it.id }) { r -> StatusRowView(r) }
+            items(rows, key = { it.id }) { r ->
+                StatusRowView(
+                    r,
+                    checking = r.id in running,
+                    angle = spinAngle,
+                    onRefresh = { runOne(r) }
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun StatusRowView(r: StatusRow) {
+private fun StatusRowView(
+    r: StatusRow,
+    checking: Boolean,
+    angle: Float,
+    onRefresh: () -> Unit
+) {
     val okColor = Color(0xFF3FB950)
     val failColor = Color(0xFFE5534B)
     Row(
@@ -7136,6 +7325,19 @@ private fun StatusRowView(r: StatusRow) {
                 Spacer(Modifier.height(2.dp))
                 Text(r.detail, color = FaintText, fontSize = 11.sp, lineHeight = 15.sp)
             }
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable(enabled = !checking) { onRefresh() },
+            contentAlignment = Alignment.Center
+        ) {
+            BalRefreshIcon(
+                color = if (checking) Accent else Accent.copy(alpha = 0.75f),
+                angle = if (checking) angle else 0f
+            )
         }
     }
 }

@@ -7001,7 +7001,7 @@ private fun ModelsPanel(
                     Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .background(Accent),
+                        .background(Color(0xFF1E3A8A)),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(

@@ -118,7 +118,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -2300,9 +2299,7 @@ fun App() {
         var kcBusy by remember { mutableStateOf(false) }
         var kcItems by remember { mutableStateOf<List<KcLogItem>?>(null) }
         var kcPickError by remember { mutableStateOf("") }
-        var kcResultTitle by remember { mutableStateOf("") }
-        var kcResultText by remember { mutableStateOf<String?>(null) }
-        var kcResultBusy by remember { mutableStateOf(false) }
+        var kcTempSeq by remember { mutableStateOf(0L) }
         fun loadKcLogs() {
             kcBusy = true
             kcPickError = ""
@@ -2476,8 +2473,6 @@ fun App() {
                                             } else when {
                                                 m.action == "kc_logs" || m.id == "kc" -> {
                                                     toolOpen = false
-                                                    kcResultTitle = ""
-                                                    kcResultText = null
                                                     kcPickOpen = true
                                                     loadKcLogs()
                                                 }
@@ -2634,10 +2629,14 @@ fun App() {
                         Modifier
                             .fillMaxWidth()
                             .heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (kcBusy) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     color = Accent,
@@ -2648,46 +2647,149 @@ fun App() {
                             }
                         }
                         if (kcPickError.isNotEmpty()) {
-                            Text(
-                                "加载失败：" + kcPickError,
-                                color = Color(0xFFFF9A94),
-                                fontSize = 13.sp
-                            )
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1B2836))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    "加载失败：" + kcPickError,
+                                    color = Color(0xFFFF9A94),
+                                    fontSize = 13.sp
+                                )
+                            }
                         }
                         val items = kcItems.orEmpty().take(10)
                         if (!kcBusy && kcPickError.isEmpty() && items.isEmpty()) {
-                            Text("没有 kc 日志", color = FaintText, fontSize = 13.sp)
-                        }
-                        items.forEach { item ->
-                            val statusLabel = when (item.status) {
-                                "done" -> "完成"
-                                "running" -> "运行中"
-                                else -> item.status
-                            }
-                            val line = listOf(item.time, item.title, statusLabel)
-                                .filter { it.isNotEmpty() }
-                                .joinToString(" · ")
-                            Row(
+                            Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable(enabled = !kcResultBusy) {
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1B2836))
+                                    .padding(horizontal = 12.dp, vertical = 16.dp)
+                            ) {
+                                Text("没有 kc 日志", color = FaintText, fontSize = 13.sp)
+                            }
+                        }
+                        items.forEach { item ->
+                            val isDone = item.status == "done" || item.status == "0" || item.status == "rc=0"
+                            val isRunning = item.status == "running"
+                            val statusLabel = when {
+                                isDone -> "完成"
+                                isRunning -> "运行中"
+                                else -> item.status
+                            }
+                            val statusColor = when {
+                                isDone -> Color(0xFF7BD88F)
+                                isRunning -> Color(0xFF8FB8E0)
+                                else -> FaintText
+                            }
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1B2836))
+                                    .clickable {
                                         kcPickOpen = false
-                                        kcResultTitle = item.title
-                                        kcResultText = null
-                                        kcResultBusy = true
+                                        val itemTitle = item.title
+                                        val logName = item.name
+                                        val dbNow = db
+                                        val sendModel = model
+                                        kcTempSeq += 1
+                                        val tempId = -kcTempSeq
+                                        if (hasNewer) {
+                                            msgs = dbNow.pageBefore(Long.MAX_VALUE, PAGE_SIZE)
+                                            hasMore = msgs.size >= PAGE_SIZE
+                                            hasNewer = false
+                                        }
+                                        val wasBottom = atBottom
+                                        msgs = msgs + Msg(
+                                            role = "bot",
+                                            text = "kc 检查中…",
+                                            id = tempId,
+                                            ts = System.currentTimeMillis()
+                                        )
+                                        if (!wasBottom) unreadCount += 1
+                                        bottomTick++
                                         scope.launch {
-                                            runCatching { apiKcCheck(url, device, token, item.name) }
-                                                .onSuccess { t -> kcResultText = t }
-                                                .onFailure { e ->
-                                                    kcResultText = "失败：" + (e.message ?: "请求失败")
+                                            val result = runCatching {
+                                                apiKcCheck(url, device, token, logName)
+                                            }
+                                            val finalText = result.fold(
+                                                onSuccess = { t ->
+                                                    "【kc 检查】$itemTitle" +
+                                                        if (t.isNotEmpty()) "\n$t" else ""
+                                                },
+                                                onFailure = { e ->
+                                                    "kc 检查失败：" + (e.message ?: "请求失败")
                                                 }
-                                            kcResultBusy = false
+                                            )
+                                            val saved = withContext(Dispatchers.IO) {
+                                                runCatching { dbNow.insert("bot", finalText) }.getOrNull()
+                                            }
+                                            if (appModel.value == sendModel) {
+                                                val finalMsg = saved ?: Msg(
+                                                    role = "bot",
+                                                    text = finalText,
+                                                    id = tempId,
+                                                    ts = System.currentTimeMillis()
+                                                )
+                                                msgs = msgs.map {
+                                                    if (it.id == tempId) finalMsg else it
+                                                }
+                                                bottomTick++
+                                            }
                                         }
                                     }
-                                    .padding(horizontal = 4.dp, vertical = 9.dp)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(line, color = TextColor, fontSize = 13.sp)
+                                Text(
+                                    item.title,
+                                    color = TextColor,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        item.time,
+                                        color = FaintText,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (statusLabel.isNotEmpty()) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Box(
+                                            Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(statusColor.copy(alpha = 0.16f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                statusLabel,
+                                                color = statusColor,
+                                                fontSize = 10.sp,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    item.name,
+                                    color = FaintText,
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -2700,62 +2802,6 @@ fun App() {
                 dismissButton = {
                     TextButton(onClick = { kcPickOpen = false }) {
                         Text("取消", color = FaintText)
-                    }
-                }
-            )
-        }
-        if (kcResultBusy || kcResultText != null) {
-            val curText = kcResultText.orEmpty()
-            val failed = curText.startsWith("失败：")
-            AlertDialog(
-                onDismissRequest = { if (!kcResultBusy) kcResultText = null },
-                containerColor = Color(0xFF16202B),
-                title = {
-                    Text(
-                        if (kcResultTitle.isNotEmpty()) "kc 检查 · " + kcResultTitle else "kc 检查",
-                        color = TextColor,
-                        fontSize = 16.sp
-                    )
-                },
-                text = {
-                    if (kcResultBusy) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                color = Accent,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("检查中…", color = FaintText, fontSize = 13.sp)
-                        }
-                    } else {
-                        SelectionContainer {
-                            Text(
-                                curText,
-                                color = if (failed) Color(0xFFFF9A94) else TextColor,
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 420.dp)
-                                    .verticalScroll(rememberScrollState())
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = { kcResultText = null },
-                        enabled = !kcResultBusy
-                    ) {
-                        Text("关闭", color = Accent)
-                    }
-                },
-                dismissButton = {
-                    if (!kcResultBusy && curText.isNotEmpty()) {
-                        TextButton(onClick = { clipboard.setText(AnnotatedString(curText)) }) {
-                            Text("复制", color = FaintText)
-                        }
                     }
                 }
             )

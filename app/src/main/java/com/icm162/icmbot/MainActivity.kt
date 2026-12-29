@@ -199,7 +199,6 @@ import kotlin.math.sin
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -268,8 +267,12 @@ private val UserBubbleDefault = Color(0xFF1F3F63)
 private val BotBubbleDefault = Color(0xFF1C242E)
 private val appUserBubble = mutableStateOf(UserBubbleDefault)
 private val appBotBubble = mutableStateOf(BotBubbleDefault)
+private val appThinkBg = mutableStateOf(AccentDefault)
 private val UserBubble: Color get() = appUserBubble.value
 private val BotBubble: Color get() = appBotBubble.value
+private val ThinkBg: Color get() = appThinkBg.value
+private val ThinkBorder: Color get() = mixColor(ThinkBg, Color.White, 0.14f)
+private val ThinkText: Color get() = mixColor(ThinkBg, Color.White, 0.72f)
 private val TextColor = Color(0xFFE3EAF2)
 private val FaintText = Color(0xFF8C9AAB)
 private val AccentDefault = Color(0xFF7FB2E5)
@@ -538,6 +541,7 @@ private fun loadProfileForModel(ctx: Context, model: String) {
     appTheme.value = Color(themeOf(ctx, model))
     appUserBubble.value = Color(userBubbleOf(ctx, model))
     appBotBubble.value = Color(botBubbleOf(ctx, model))
+    appThinkBg.value = Color(thinkBgOf(ctx, model))
 }
 
 // 每个模型一套图标色和主题色，默认值
@@ -555,6 +559,14 @@ private fun darkenTheme(c: Int): Int {
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv)
     hsv[2] = hsv[2].coerceIn(0.28f, 0.55f)
+    return android.graphics.Color.HSVToColor(hsv)
+}
+
+// 思考框背景：更深一档，仍保留色相和饱和度
+private fun darkenThink(c: Int): Int {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv)
+    hsv[2] = hsv[2].coerceIn(0.18f, 0.30f)
     return android.graphics.Color.HSVToColor(hsv)
 }
 
@@ -583,6 +595,15 @@ private fun setUserBubble(ctx: Context, c: Int, model: String = appModel.value) 
     val v = c or 0xFF000000.toInt()
     sp(ctx).edit().putInt(pKey("bubbleUser", model), v).apply()
     if (model == appModel.value) appUserBubble.value = Color(v)
+}
+
+private fun thinkBgOf(ctx: Context, model: String = appModel.value): Int =
+    sp(ctx).getInt(pKey("thinkBg", model), darkenThink(defaultAccentOf(model)))
+
+private fun setThinkBg(ctx: Context, c: Int, model: String = appModel.value) {
+    val v = c or 0xFF000000.toInt()
+    sp(ctx).edit().putInt(pKey("thinkBg", model), v).apply()
+    if (model == appModel.value) appThinkBg.value = Color(v)
 }
 
 private fun botBubbleOf(ctx: Context, model: String = appModel.value): Int =
@@ -3536,15 +3557,17 @@ fun Bubble(
                     val tSize = (fontSize - 6f).coerceAtLeast(7f)
                     Text(
                         if (thinkOpen) "折叠思考" else "展开思考",
-                        color = Accent,
-                        fontSize = 12.sp,
+                        color = ThinkText,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF121922))
-                            .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(ThinkBg)
+                            .border(1.dp, ThinkBorder, RoundedCornerShape(7.dp))
                             .clickable { thinkOpen = !thinkOpen }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
                     )
+                    Spacer(Modifier.height(3.dp))
                     if (thinkOpen) {
                         Box(
                             Modifier
@@ -3552,8 +3575,8 @@ fun Bubble(
                                 .fillMaxWidth()
                                 .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.75f)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF121922))
-                                .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
+                                .background(ThinkBg)
+                                .border(1.dp, ThinkBorder, RoundedCornerShape(8.dp))
                         ) {
                             Text(
                                 tText,
@@ -3744,8 +3767,8 @@ fun TypingBubble(
                         .widthIn(max = 260.dp)
                         .heightIn(max = maxH)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF121922))
-                        .border(1.dp, Color(0xFF2B3948), RoundedCornerShape(8.dp))
+                        .background(ThinkBg)
+                        .border(1.dp, ThinkBorder, RoundedCornerShape(8.dp))
                         .clickable { expanded = !expanded }
                         .padding(horizontal = 8.dp, vertical = 6.dp)
                 ) {
@@ -5114,8 +5137,9 @@ fun SettingsPanel(
             value = tok,
             onValueChange = { tok = it },
             textStyle = TextStyle(fontFamily = LocalChatFont.current),
-            visualTransformation = if (tokHidden) PasswordVisualTransformation()
+            visualTransformation = if (tokHidden) FixedMaskTrans()
             else LatinTrans(LocalLatinFam.current),
+            singleLine = true,
             label = { Text("Token") },
             trailingIcon = {
                 EyeToggleIcon(hidden = tokHidden, onToggle = { tokHidden = !tokHidden })
@@ -5128,8 +5152,9 @@ fun SettingsPanel(
             value = fpv,
             onValueChange = { fpv = it },
             textStyle = TextStyle(fontFamily = LocalChatFont.current),
-            visualTransformation = if (fpHidden) PasswordVisualTransformation()
+            visualTransformation = if (fpHidden) FixedMaskTrans()
             else LatinTrans(LocalLatinFam.current),
+            singleLine = true,
             label = { Text("证书指纹（SHA-256）") },
             trailingIcon = {
                 EyeToggleIcon(hidden = fpHidden, onToggle = { fpHidden = !fpHidden })
@@ -6242,6 +6267,10 @@ private fun ProfilePanel(
                         colorMenu = false
                         picking = 4
                     }
+                    ColorPickRow("思考框/按钮", "思考框和展开按钮背景", ThinkBg) {
+                        colorMenu = false
+                        picking = 5
+                    }
                 }
             }
         }
@@ -6253,13 +6282,15 @@ private fun ProfilePanel(
             1 -> "主题颜色"
             2 -> "图标颜色"
             3 -> "我的气泡"
-            else -> "AI 气泡"
+            4 -> "AI 气泡"
+            else -> "思考框/按钮"
         }
         val initial = when (picking) {
             1 -> themeOf(ctx, appModel.value)
             2 -> iconOf(ctx, appModel.value)
             3 -> userBubbleOf(ctx, appModel.value)
-            else -> botBubbleOf(ctx, appModel.value)
+            4 -> botBubbleOf(ctx, appModel.value)
+            else -> thinkBgOf(ctx, appModel.value)
         }
         ColorPickerDialog(
             title = title,
@@ -6272,7 +6303,8 @@ private fun ProfilePanel(
                     1 -> setTheme(ctx, defaultAccentOf(appModel.value))
                     2 -> setIcon(ctx, defaultAccentOf(appModel.value))
                     3 -> setUserBubble(ctx, 0xFF1F3F63.toInt())
-                    else -> setBotBubble(ctx, 0xFF1C242E.toInt())
+                    4 -> setBotBubble(ctx, 0xFF1C242E.toInt())
+                    else -> setThinkBg(ctx, darkenThink(defaultAccentOf(appModel.value)))
                 }
                 picking = 0
             },
@@ -6281,7 +6313,8 @@ private fun ProfilePanel(
                     1 -> setTheme(ctx, c)
                     2 -> setIcon(ctx, c)
                     3 -> setUserBubble(ctx, c)
-                    else -> setBotBubble(ctx, c)
+                    4 -> setBotBubble(ctx, c)
+                    else -> setThinkBg(ctx, c)
                 }
                 picking = 0
             }
@@ -7141,39 +7174,37 @@ private fun ServerStatusPanel(
         }
     }
 
+    var round by remember { mutableStateOf(false) }
+
     val runOne: (StatusRow) -> Unit = { r ->
-        if (r.id !in running) {
+        if (!round && r.id !in running) {
             running = running + r.id
             rows = rows.map { if (it.id == r.id) it.copy(state = "running", detail = "") else it }
             scope.launch {
-                val row = if (r.kind == "client") {
-                    try {
-                        apiChecks(url, device, token)
-                        StatusRow(r.id, r.title, r.kind, "ok", "服务器连通")
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
-                    }
-                } else {
-                    try {
-                        val j = apiCheckRun(url, device, token, r.id)
-                        val ok = j.optBoolean("success", false)
-                        val err = j.optString("error")
-                        val out = j.optString("output")
-                        if (ok) StatusRow(r.id, r.title, r.kind, "ok")
-                        else StatusRow(
-                            r.id, r.title, r.kind, "fail",
-                            truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
-                        )
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
-                    }
-                }
+                val row = runCheckOne(url, device, token, r)
                 rows = rows.map { if (it.id == r.id) row else it }
                 running = running - r.id
+            }
+        }
+    }
+
+    val runAll: () -> Unit = {
+        if (!round && !busy) {
+            round = true
+            scope.launch {
+                try {
+                    val targets = rows
+                    for (r in targets) {
+                        running = running + r.id
+                        rows = rows.map { if (it.id == r.id) it.copy(state = "running", detail = "") else it }
+                        val row = runCheckOne(url, device, token, r)
+                        rows = rows.map { if (it.id == r.id) row else it }
+                        running = running - r.id
+                    }
+                } finally {
+                    running = emptySet()
+                    round = false
+                }
             }
         }
     }
@@ -7193,8 +7224,14 @@ private fun ServerStatusPanel(
                 fontSize = 17.sp,
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = { if (!busy) tick++ }, enabled = !busy) {
-                Text("刷新", color = if (busy) FaintText else Accent)
+            TextButton(
+                onClick = runAll,
+                enabled = !busy && !round && rows.isNotEmpty()
+            ) {
+                Text("轮检", color = if (busy || round || rows.isEmpty()) FaintText else Accent)
+            }
+            TextButton(onClick = { if (!busy && !round) tick++ }, enabled = !busy && !round) {
+                Text("刷新", color = if (busy || round) FaintText else Accent)
             }
             TextButton(onClick = onBack) {
                 Text("返回", color = Accent)
@@ -7258,6 +7295,7 @@ private fun ServerStatusPanel(
                 StatusRowView(
                     r,
                     checking = r.id in running,
+                    canRefresh = !round && !busy,
                     angle = spinAngle,
                     onRefresh = { runOne(r) }
                 )
@@ -7266,10 +7304,43 @@ private fun ServerStatusPanel(
     }
 }
 
+private suspend fun runCheckOne(
+    url: String,
+    device: String,
+    token: String,
+    r: StatusRow
+): StatusRow = if (r.kind == "client") {
+    try {
+        apiChecks(url, device, token)
+        StatusRow(r.id, r.title, r.kind, "ok")
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
+    }
+} else {
+    try {
+        val j = apiCheckRun(url, device, token, r.id)
+        val ok = j.optBoolean("success", false)
+        val err = j.optString("error")
+        val out = j.optString("output")
+        if (ok) StatusRow(r.id, r.title, r.kind, "ok")
+        else StatusRow(
+            r.id, r.title, r.kind, "fail",
+            truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
+        )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        StatusRow(r.id, r.title, r.kind, "fail", checkErrorText(e))
+    }
+}
+
 @Composable
 private fun StatusRowView(
     r: StatusRow,
     checking: Boolean,
+    canRefresh: Boolean,
     angle: Float,
     onRefresh: () -> Unit
 ) {
@@ -7304,12 +7375,20 @@ private fun StatusRowView(
                     color = Accent,
                     strokeWidth = 2.dp
                 )
-                else -> Text("…", color = FaintText, fontSize = 13.sp)
+                else -> Canvas(Modifier.size(14.dp)) {
+                    val rad = 1.5.dp.toPx()
+                    val gap = 4.dp.toPx()
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    drawCircle(FaintText, rad, Offset(cx - gap, cy))
+                    drawCircle(FaintText, rad, Offset(cx, cy))
+                    drawCircle(FaintText, rad, Offset(cx + gap, cy))
+                }
             }
         }
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(r.title, color = TextColor, fontSize = 14.sp)
+            Text(r.title, color = TextColor, fontSize = 14.sp, lineHeight = 18.sp)
             val statusText = when (r.state) {
                 "ok" -> "成功"
                 "fail" -> "失败"
@@ -7321,10 +7400,10 @@ private fun StatusRowView(
                 "fail" -> failColor
                 else -> FaintText
             }
-            Text(statusText, color = statusColor, fontSize = 11.sp)
+            Text(statusText, color = statusColor, fontSize = 11.sp, lineHeight = 14.sp)
             if (r.detail.isNotEmpty()) {
                 Spacer(Modifier.height(2.dp))
-                Text(r.detail, color = FaintText, fontSize = 11.sp, lineHeight = 15.sp)
+                Text(r.detail, color = FaintText, fontSize = 11.sp, lineHeight = 14.sp)
             }
         }
         Spacer(Modifier.width(6.dp))
@@ -7332,11 +7411,15 @@ private fun StatusRowView(
             Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .clickable(enabled = !checking) { onRefresh() },
+                .clickable(enabled = !checking && canRefresh) { onRefresh() },
             contentAlignment = Alignment.Center
         ) {
             BalRefreshIcon(
-                color = if (checking) Accent else Accent.copy(alpha = 0.75f),
+                color = when {
+                    checking -> Accent
+                    !canRefresh -> FaintText
+                    else -> Accent.copy(alpha = 0.75f)
+                },
                 angle = if (checking) angle else 0f
             )
         }
@@ -7753,6 +7836,22 @@ private fun applyLatin(a: AnnotatedString, latin: FontFamily?): AnnotatedString 
                 i++
             }
         }
+    }
+}
+
+// 掩码固定显示 8 个点，不随真实内容变长
+private class FixedMaskTrans(private val dots: Int = 8) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val len = text.length
+        if (len == 0) return TransformedText(AnnotatedString(""), OffsetMapping.Identity)
+        val masked = AnnotatedString("•".repeat(dots))
+        val mapping = object : OffsetMapping {
+            override fun originalToTransformed(offset: Int): Int =
+                (offset.coerceIn(0, len) * dots) / len
+            override fun transformedToOriginal(offset: Int): Int =
+                (offset.coerceIn(0, dots) * len) / dots
+        }
+        return TransformedText(masked, mapping)
     }
 }
 

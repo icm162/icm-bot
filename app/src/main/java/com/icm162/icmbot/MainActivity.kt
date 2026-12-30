@@ -3156,6 +3156,17 @@ fun App() {
                                                                                 )
                                                                             )
                                                                         }
+                                                                        for (v in result.videos) {
+                                                                            if (v.isNotBlank()) {
+                                                                                list.add(
+                                                                                    dbNow.insert(
+                                                                                        "bot", "",
+                                                                                        null,
+                                                                                        videoUrl = v
+                                                                                    )
+                                                                                )
+                                                                            }
+                                                                        }
                                                                         list
                                                                     }
                                                                     if (added.isNotEmpty() && appModel.value == sendModel) {
@@ -4692,21 +4703,31 @@ private fun saveVideoToGallery(
 ): String? {
     val tmp = File(ctx.cacheDir, "icmbot_vid_${System.currentTimeMillis()}.mp4")
     return try {
-        val req = Request.Builder().url(url).get().build()
-        DOWNLOAD_HTTP.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
-            val body = r.body ?: throw RuntimeException("空响应")
-            val total = body.contentLength()
-            var done = 0L
-            val buf = ByteArray(1 shl 16)
-            body.byteStream().use { input ->
-                tmp.outputStream().use { out ->
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (total > 0) onProgress(((done * 100) / total).toInt().coerceIn(0, 100))
+        if (url.startsWith("file://")) {
+            val srcPath = Uri.parse(url).path ?: url.removePrefix("file://")
+            val src = File(srcPath)
+            if (!src.isFile) throw RuntimeException("视频文件不存在")
+            src.inputStream().use { input ->
+                tmp.outputStream().use { out -> input.copyTo(out) }
+            }
+            onProgress(100)
+        } else {
+            val req = Request.Builder().url(url).get().build()
+            DOWNLOAD_HTTP.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
+                val body = r.body ?: throw RuntimeException("空响应")
+                val total = body.contentLength()
+                var done = 0L
+                val buf = ByteArray(1 shl 16)
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            if (total > 0) onProgress(((done * 100) / total).toInt().coerceIn(0, 100))
+                        }
                     }
                 }
             }
@@ -4765,7 +4786,12 @@ private fun videoFrameThumb(ctx: Context, url: String): Pair<Bitmap?, Float?> {
     val bmp = runCatching {
         val r = MediaMetadataRetriever()
         try {
-            r.setDataSource(url, emptyMap<String, String>())
+            if (url.startsWith("file://")) {
+                val localPath = Uri.parse(url).path ?: url.removePrefix("file://")
+                r.setDataSource(localPath)
+            } else {
+                r.setDataSource(url, emptyMap<String, String>())
+            }
             val vw = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toFloatOrNull()
             val vh = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toFloatOrNull()
             val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0

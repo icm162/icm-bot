@@ -14,7 +14,8 @@ import java.util.concurrent.TimeUnit
 
 data class LocalScriptResult(
     val text: String,
-    val images: List<String>
+    val images: List<String>,
+    val videos: List<String> = emptyList()
 )
 
 object LocalScriptEngine {
@@ -25,6 +26,18 @@ object LocalScriptEngine {
             .followSslRedirects(true)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private const val MAX_VIDEO_BYTES = 300L * 1024 * 1024
+    private const val MIN_VIDEO_BYTES = 1024L
+
+    private val VIDEO_HTTP by lazy {
+        IMG_HTTP.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
             .build()
     }
 
@@ -67,6 +80,13 @@ object LocalScriptEngine {
             }
             js.set("downloadImage", JSFunction(js, downloadImage))
 
+            val downloadVideo = JavaCallback { _, args ->
+                val url = if (args.length() > 0) args.getString(0) else null
+                val referer = if (args.length() > 1) args.getString(1) else null
+                downloadVideoFile(ctx, url, referer)
+            }
+            js.set("downloadVideo", JSFunction(js, downloadVideo))
+
             val source = code + "\n;run(" + JSONObject.quote(input) + ");"
             val raw = js.executeScript(source, "local_script.js")
             if (raw !is String) {
@@ -101,7 +121,15 @@ object LocalScriptEngine {
                     if (p.isNotEmpty()) images.add(p)
                 }
             }
-            LocalScriptResult(outText, images)
+            val videos = ArrayList<String>()
+            val varr = obj.optJSONArray("videos")
+            if (varr != null) {
+                for (i in 0 until varr.length()) {
+                    val p = varr.optString(i, "").trim()
+                    if (p.isNotEmpty()) videos.add(p)
+                }
+            }
+            LocalScriptResult(outText, images, videos)
         } catch (_: Throwable) {
             LocalScriptResult("脚本返回的 JSON 无法解析：" + text.take(200), emptyList())
         }
@@ -174,6 +202,63 @@ object LocalScriptEngine {
             out = ""
         }
         return out
+    }
+
+    private fun downloadVideoFile(ctx: Context, url: String?, referer: String?): String {
+        val target = url?.trim().orEmpty()
+        if (target.isEmpty()) return ""
+        var part: File? = null
+        return try {
+            val builder = Request.Builder().url(target).get()
+            if (!referer.isNullOrBlank()) builder.header("Referer", referer.trim())
+            var result = ""
+            VIDEO_HTTP.newCall(builder.build()).execute().use { r ->
+                if (!r.isSuccessful) return ""
+                val body = r.body ?: return ""
+                val ct = r.header("Content-Type")?.lowercase().orEmpty()
+                if (ct.contains("text/html") || ct.contains("application/json")) return ""
+                val declared = body.contentLength()
+                if (declared > MAX_VIDEO_BYTES) return ""
+                val dir = File(ctx.filesDir, "local_script_imgs")
+                dir.mkdirs()
+                val name = sha256Hex(target) + ".mp4"
+                val dest = File(dir, name)
+                val tmp = File(dir, "$name.part")
+                part = tmp
+                var total = 0L
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 16)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > MAX_VIDEO_BYTES) {
+                                throw RuntimeException("视频超过大小上限")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (total < MIN_VIDEO_BYTES) {
+                    tmp.delete()
+                    part = null
+                    return ""
+                }
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.delete()
+                    part = null
+                    return ""
+                }
+                part = null
+                result = "file://" + dest.absolutePath
+            }
+            result
+        } catch (_: Throwable) {
+            runCatching { part?.delete() }
+            ""
+        }
     }
 
     private fun sniffImageExt(b: ByteArray): String? {

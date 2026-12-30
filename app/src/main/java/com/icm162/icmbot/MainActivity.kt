@@ -24,7 +24,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -4222,6 +4226,28 @@ private const val XHS_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS 
 private fun isXhsCdnUrl(url: String): Boolean =
     (url.startsWith("http://") || url.startsWith("https://")) && url.contains("xhscdn.com")
 
+// 小红书视频播放缓存：进程级单例，播完/关闭播放器都不清，循环播放直接复用
+private const val VIDEO_CACHE_MAX_BYTES = 512L * 1024 * 1024
+private val videoCacheLock = Any()
+
+@Volatile
+private var videoSimpleCache: SimpleCache? = null
+
+private fun videoCache(ctx: Context): SimpleCache {
+    videoSimpleCache?.let { return it }
+    synchronized(videoCacheLock) {
+        videoSimpleCache?.let { return it }
+        val appCtx = ctx.applicationContext
+        val cache = SimpleCache(
+            File(appCtx.cacheDir, "video_cache"),
+            LeastRecentlyUsedCacheEvictor(VIDEO_CACHE_MAX_BYTES),
+            StandaloneDatabaseProvider(appCtx)
+        )
+        videoSimpleCache = cache
+        return cache
+    }
+}
+
 // 从剪贴板文本里挑一个小红书链接
 private fun xhsLinkOf(text: String): String? {
     if (text.isBlank()) return null
@@ -5030,7 +5056,13 @@ fun VideoBar(url: String) {
                 val httpFactory = DefaultHttpDataSource.Factory()
                     .setDefaultRequestProperties(mapOf("Referer" to XHS_REFERER, "User-Agent" to XHS_UA))
                     .setAllowCrossProtocolRedirects(true)
-                val source = DefaultMediaSourceFactory(httpFactory)
+                // 远端视频外包一层缓存，循环播放和重开都不再重新拉流
+                val cacheFactory = CacheDataSource.Factory()
+                    .setCache(videoCache(ctx))
+                    .setUpstreamDataSourceFactory(httpFactory)
+                    .setCacheKeyFactory { spec -> spec.uri.toString() }
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                val source = DefaultMediaSourceFactory(cacheFactory)
                     .createMediaSource(MediaItem.fromUri(url))
                 player.setMediaSource(source)
             } else {

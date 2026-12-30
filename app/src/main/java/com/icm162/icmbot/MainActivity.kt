@@ -1765,6 +1765,10 @@ private fun menuSupported(m: MenuItem): Boolean {
     return true
 }
 
+// 纯本地执行功能（不走网关/接口交互）
+private fun isLocalMenu(m: MenuItem): Boolean =
+    m.action.startsWith("local_script:")
+
 private fun parseMenu(j: JSONObject, base: String): List<MenuItem> {
     val arr = j.optJSONArray("menu") ?: return emptyList()
     val out = ArrayList<MenuItem>()
@@ -3174,7 +3178,11 @@ fun App() {
                                             }
                                         },
                                     contentAlignment = Alignment.Center
-                                ) { ToolIcon(m, imageLoader, if (menuSupported(m)) ToolIconColor else Color(0xFF5A6572)) }
+                                ) { ToolIcon(m, imageLoader, when {
+                                    !menuSupported(m) -> Color(0xFF5A6572)
+                                    isLocalMenu(m) -> ToolIconColor
+                                    else -> Accent
+                                }) }
                             }
                         }
                     }
@@ -6589,7 +6597,7 @@ private fun ProfilePanel(
                         colorMenu = false
                         picking = 5
                     }
-                    ColorPickRow("功能图标", "功能菜单里的图标", ToolIconColor) {
+                    ColorPickRow("本地功能图标", "本地功能菜单的图标颜色（默认淡橙）", ToolIconColor) {
                         colorMenu = false
                         picking = 6
                     }
@@ -6606,7 +6614,7 @@ private fun ProfilePanel(
             3 -> "我的气泡"
             4 -> "AI 气泡"
             5 -> "思考框/按钮"
-            else -> "功能图标"
+            else -> "本地功能图标"
         }
         val initial = when (picking) {
             1 -> themeOf(ctx, appModel.value)

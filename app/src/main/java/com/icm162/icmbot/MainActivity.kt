@@ -24,6 +24,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -4213,6 +4215,13 @@ private fun installApk(ctx: Context, file: File) {
     ctx.startActivity(i)
 }
 
+// 小红书 CDN 视频需要带 Referer 和 iOS Safari UA，网关和播放器共用
+private const val XHS_REFERER = "https://www.xiaohongshu.com/"
+private const val XHS_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+private fun isXhsCdnUrl(url: String): Boolean =
+    (url.startsWith("http://") || url.startsWith("https://")) && url.contains("xhscdn.com")
+
 // 从剪贴板文本里挑一个小红书链接
 private fun xhsLinkOf(text: String): String? {
     if (text.isBlank()) return null
@@ -4712,7 +4721,11 @@ private fun saveVideoToGallery(
             }
             onProgress(100)
         } else {
-            val req = Request.Builder().url(url).get().build()
+            val rb = Request.Builder().url(url).get()
+            if (isXhsCdnUrl(url)) {
+                rb.header("Referer", XHS_REFERER).header("User-Agent", XHS_UA)
+            }
+            val req = rb.build()
             DOWNLOAD_HTTP.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}")
                 val body = r.body ?: throw RuntimeException("空响应")
@@ -4789,6 +4802,8 @@ private fun videoFrameThumb(ctx: Context, url: String): Pair<Bitmap?, Float?> {
             if (url.startsWith("file://")) {
                 val localPath = Uri.parse(url).path ?: url.removePrefix("file://")
                 r.setDataSource(localPath)
+            } else if (isXhsCdnUrl(url)) {
+                r.setDataSource(url, mapOf("Referer" to XHS_REFERER, "User-Agent" to XHS_UA))
             } else {
                 r.setDataSource(url, emptyMap<String, String>())
             }
@@ -5011,7 +5026,16 @@ fun VideoBar(url: String) {
             }
         }
         LaunchedEffect(url) {
-            player.setMediaItem(MediaItem.fromUri(url))
+            if (isXhsCdnUrl(url)) {
+                val httpFactory = DefaultHttpDataSource.Factory()
+                    .setDefaultRequestProperties(mapOf("Referer" to XHS_REFERER, "User-Agent" to XHS_UA))
+                    .setAllowCrossProtocolRedirects(true)
+                val source = DefaultMediaSourceFactory(httpFactory)
+                    .createMediaSource(MediaItem.fromUri(url))
+                player.setMediaSource(source)
+            } else {
+                player.setMediaItem(MediaItem.fromUri(url))
+            }
             player.prepare()
         }
         Dialog(

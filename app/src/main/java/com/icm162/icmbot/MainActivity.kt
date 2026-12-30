@@ -266,6 +266,9 @@ private val BarBase = Color(0xFF141A21)
 private val UserBubbleDefault = Color(0xFF1F3F63)
 private val BotBubbleDefault = Color(0xFF1C242E)
 private val AccentDefault = Color(0xFF7FB2E5)
+private val ToolIconDefault = Color(0xFFF0B27A)
+private val appToolIcon = mutableStateOf(ToolIconDefault)
+private val ToolIconColor: Color get() = appToolIcon.value
 private val appUserBubble = mutableStateOf(UserBubbleDefault)
 private val appBotBubble = mutableStateOf(BotBubbleDefault)
 private val appThinkBg = mutableStateOf(AccentDefault)
@@ -387,7 +390,7 @@ private val POLL_HTTP: OkHttpClient by lazy {
 // 图片专用客户端：表情包从服务器 /media 来、网图（xhs 等）来自外部 CDN。
 // 服务器那台是自签证书，外部图又不能用钉扎，所以这里单独一套：都放行，只有访问
 // 自己服务器时才带设备头。
-private val IMG_HTTP: OkHttpClient by lazy {
+internal val IMG_HTTP: OkHttpClient by lazy {
     val trust = object : X509TrustManager {
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -577,6 +580,7 @@ private fun loadProfileForModel(ctx: Context, model: String) {
     appUserBubble.value = Color(userBubbleOf(ctx, model))
     appBotBubble.value = Color(botBubbleOf(ctx, model))
     appThinkBg.value = Color(thinkBgOf(ctx, model))
+    appToolIcon.value = Color(toolIconOf(ctx, model))
 }
 
 // 每个模型一套图标色和主题色，默认值
@@ -612,6 +616,15 @@ private fun setIcon(ctx: Context, c: Int, model: String = appModel.value) {
     val v = c or 0xFF000000.toInt()
     sp(ctx).edit().putInt(pKey("accent", model), v).apply()
     if (model == appModel.value) appAccent.value = Color(v)
+}
+
+private fun toolIconOf(ctx: Context, model: String = appModel.value): Int =
+    sp(ctx).getInt(pKey("toolIcon", model), 0xFFF0B27A.toInt())
+
+private fun setToolIcon(ctx: Context, c: Int, model: String = appModel.value) {
+    val v = c or 0xFF000000.toInt()
+    sp(ctx).edit().putInt(pKey("toolIcon", model), v).apply()
+    if (model == appModel.value) appToolIcon.value = Color(v)
 }
 
 private fun themeOf(ctx: Context, model: String = appModel.value): Int =
@@ -700,7 +713,7 @@ private fun clearPersonaLocal(ctx: Context, model: String) {
     val avatar = getBotAvatar(ctx, model)
     val e = sp(ctx).edit()
     for (k in listOf(
-        "accent", "theme", "bubbleUser", "bubbleBot", "thinkBg",
+        "accent", "theme", "bubbleUser", "bubbleBot", "thinkBg", "toolIcon",
         "botName", "botSub", "botAvatar", "provider", "providerLabel"
     )) {
         e.remove(pKey(k, model))
@@ -1742,11 +1755,13 @@ data class MenuItem(
 )
 
 // App 自己支持的能力；菜单项要求的 ops 不全在这张表里就置灰
-private val APP_MENU_OPS = setOf("send_text", "pick_image", "clipboard_xhs", "kc_logs")
+private val APP_MENU_OPS = setOf("send_text", "pick_image", "clipboard_xhs", "kc_logs", "local_script")
 
 private fun menuSupported(m: MenuItem): Boolean {
     if (m.ops.any { it !in APP_MENU_OPS }) return false
-    if (m.action.isNotEmpty() && m.action !in APP_MENU_OPS) return false
+    if (m.action.isNotEmpty() && m.action !in APP_MENU_OPS &&
+        !m.action.startsWith("local_script:")
+    ) return false
     return true
 }
 
@@ -1794,6 +1809,38 @@ private suspend fun apiMenu(
         val s = r.body?.string() ?: ""
         if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
         parseMenu(JSONObject(s), base)
+    }
+}
+
+private data class LocalScriptItem(val id: String, val code: String)
+
+private suspend fun apiScripts(
+    base: String,
+    device: String,
+    token: String
+): List<LocalScriptItem> = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/scripts")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        val j = JSONObject(s)
+        if (!j.optBoolean("ok", true)) {
+            throw RuntimeException(j.optString("error").ifEmpty { "请求失败" })
+        }
+        val arr = j.optJSONArray("scripts") ?: JSONArray()
+        val out = ArrayList<LocalScriptItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").trim()
+            if (id.isEmpty() || id.startsWith(".") || id.contains('/') || id.contains('\\')) continue
+            out.add(LocalScriptItem(id, o.optString("code")))
+        }
+        out
     }
 }
 
@@ -2860,6 +2907,7 @@ fun App() {
         val clipboard = LocalClipboardManager.current
         var kcPickOpen by remember { mutableStateOf(false) }
         var kcBusy by remember { mutableStateOf(false) }
+        var scriptBusy by remember { mutableStateOf(false) }
         var kcItems by remember { mutableStateOf<List<KcLogItem>?>(null) }
         var kcPickError by remember { mutableStateOf("") }
         var kcTempSeq by remember { mutableStateOf(0L) }
@@ -3059,6 +3107,66 @@ fun App() {
                                                         submitMsg("/xhs $link", emptyList(), false)
                                                     }
                                                 }
+                                                m.action.startsWith("local_script:") -> {
+                                                    val scriptId = m.action.removePrefix("local_script:")
+                                                    if (scriptId.isEmpty() || scriptId.contains('/') ||
+                                                        scriptId.contains('\\') || scriptId.startsWith(".")
+                                                    ) {
+                                                        Toast.makeText(
+                                                            ctx, "脚本还没同步，请先刷新功能菜单", Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    } else {
+                                                        val scriptFile = File(ctx.filesDir, "local_scripts/$scriptId.js")
+                                                        if (!scriptFile.isFile) {
+                                                            Toast.makeText(
+                                                                ctx, "脚本还没同步，请先刷新功能菜单", Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        } else if (!scriptBusy) {
+                                                            scriptBusy = true
+                                                            toolOpen = false
+                                                            val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                                            val clipText = cm?.primaryClip?.getItemAt(0)
+                                                                ?.coerceToText(ctx)?.toString().orEmpty()
+                                                            val sendModel = model
+                                                            val dbNow = db
+                                                            scope.launch {
+                                                                try {
+                                                                    val result = runCatching {
+                                                                        LocalScriptEngine.run(ctx, scriptFile, clipText)
+                                                                    }.getOrElse { e ->
+                                                                        LocalScriptResult(
+                                                                            "脚本运行失败：" + (e.message ?: e.javaClass.simpleName),
+                                                                            emptyList()
+                                                                        )
+                                                                    }
+                                                                    val added = withContext(Dispatchers.IO) {
+                                                                        val list = ArrayList<Msg>()
+                                                                        if (result.text.isNotBlank()) {
+                                                                            list.add(dbNow.insert("bot", result.text))
+                                                                        }
+                                                                        if (result.images.isNotEmpty()) {
+                                                                            list.add(
+                                                                                dbNow.insert(
+                                                                                    "bot", "",
+                                                                                    encodeImages(result.images)
+                                                                                )
+                                                                            )
+                                                                        }
+                                                                        list
+                                                                    }
+                                                                    if (added.isNotEmpty() && appModel.value == sendModel) {
+                                                                        val wasBottom = atBottom
+                                                                        msgs = msgs + added
+                                                                        if (!wasBottom) unreadCount += added.size
+                                                                        bottomTick++
+                                                                    }
+                                                                } finally {
+                                                                    scriptBusy = false
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 m.send.isNotEmpty() -> {
                                                     toolOpen = false
                                                     submitMsg(m.send, emptyList(), false)
@@ -3066,7 +3174,7 @@ fun App() {
                                             }
                                         },
                                     contentAlignment = Alignment.Center
-                                ) { ToolIcon(m, imageLoader, if (menuSupported(m)) Accent else Color(0xFF5A6572)) }
+                                ) { ToolIcon(m, imageLoader, if (menuSupported(m)) ToolIconColor else Color(0xFF5A6572)) }
                             }
                         }
                     }
@@ -3096,7 +3204,13 @@ fun App() {
                             .clickable(enabled = !menuBusy) {
                                 menuBusy = true
                                 scope.launch {
-                                    val fetched = runCatching { apiMenu(url, device, token) }.getOrNull()
+                                    val menuTask = async { runCatching { apiMenu(url, device, token) } }
+                                    val scriptsTask = async { runCatching { apiScripts(url, device, token) } }
+                                    val menuRes = menuTask.await()
+                                    val scriptsRes = scriptsTask.await()
+                                    var menuFailed = false
+                                    var scriptFailed = false
+                                    val fetched = menuRes.getOrNull()
                                     if (!fetched.isNullOrEmpty()) {
                                         // 已有的更新字段、位置不动；网关新加的排到最右
                                         val byId = fetched.associateBy { it.id }
@@ -3109,7 +3223,35 @@ fun App() {
                                         saveMenuCache(ctx, out)
                                         saveMenuOrder(ctx, out.map { it.id })
                                     } else {
+                                        menuFailed = true
+                                    }
+                                    val scripts = scriptsRes.getOrNull()
+                                    if (scripts != null) {
+                                        withContext(Dispatchers.IO) {
+                                            val dir = File(ctx.filesDir, "local_scripts")
+                                            if (dir.mkdirs() || dir.isDirectory) {
+                                                scripts.forEach { s ->
+                                                    val ok = runCatching {
+                                                        File(dir, s.id + ".js")
+                                                            .writeText(s.code, Charsets.UTF_8)
+                                                    }.isSuccess
+                                                    if (!ok) scriptFailed = true
+                                                }
+                                            } else {
+                                                scriptFailed = true
+                                            }
+                                        }
+                                    } else {
+                                        scriptFailed = true
+                                    }
+                                    if (menuFailed && scriptFailed) {
+                                        Toast.makeText(
+                                            ctx, "更新菜单和脚本失败", Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else if (menuFailed) {
                                         Toast.makeText(ctx, "更新菜单失败", Toast.LENGTH_SHORT).show()
+                                    } else if (scriptFailed) {
+                                        Toast.makeText(ctx, "同步脚本失败", Toast.LENGTH_SHORT).show()
                                     }
                                     menuBusy = false
                                 }
@@ -5816,7 +5958,7 @@ private fun ProfilePanel(
     var firstTs by remember { mutableStateOf(0L) }
     var editing by remember { mutableStateOf(0) }
     var editText by remember { mutableStateOf("") }
-    var picking by remember { mutableStateOf(0) } // 1=主题色 2=图标色 3=我的气泡 4=AI气泡
+    var picking by remember { mutableStateOf(0) } // 1=主题色 2=图标色 3=我的气泡 4=AI气泡 5=思考框 6=功能图标
     var colorMenu by remember { mutableStateOf(false) }
     var personaOpen by remember { mutableStateOf(false) }
     var personaText by remember { mutableStateOf("") }
@@ -6447,6 +6589,10 @@ private fun ProfilePanel(
                         colorMenu = false
                         picking = 5
                     }
+                    ColorPickRow("功能图标", "功能菜单里的图标", ToolIconColor) {
+                        colorMenu = false
+                        picking = 6
+                    }
                 }
             }
         }
@@ -6459,14 +6605,16 @@ private fun ProfilePanel(
             2 -> "图标颜色"
             3 -> "我的气泡"
             4 -> "AI 气泡"
-            else -> "思考框/按钮"
+            5 -> "思考框/按钮"
+            else -> "功能图标"
         }
         val initial = when (picking) {
             1 -> themeOf(ctx, appModel.value)
             2 -> iconOf(ctx, appModel.value)
             3 -> userBubbleOf(ctx, appModel.value)
             4 -> botBubbleOf(ctx, appModel.value)
-            else -> thinkBgOf(ctx, appModel.value)
+            5 -> thinkBgOf(ctx, appModel.value)
+            else -> toolIconOf(ctx, appModel.value)
         }
         ColorPickerDialog(
             title = title,
@@ -6480,7 +6628,8 @@ private fun ProfilePanel(
                     2 -> setIcon(ctx, defaultAccentOf(appModel.value))
                     3 -> setUserBubble(ctx, 0xFF1F3F63.toInt())
                     4 -> setBotBubble(ctx, 0xFF1C242E.toInt())
-                    else -> setThinkBg(ctx, darkenThink(defaultAccentOf(appModel.value)))
+                    5 -> setThinkBg(ctx, darkenThink(defaultAccentOf(appModel.value)))
+                    else -> setToolIcon(ctx, 0xFFF0B27A.toInt())
                 }
                 picking = 0
             },
@@ -6490,7 +6639,8 @@ private fun ProfilePanel(
                     2 -> setIcon(ctx, c)
                     3 -> setUserBubble(ctx, c)
                     4 -> setBotBubble(ctx, c)
-                    else -> setThinkBg(ctx, c)
+                    5 -> setThinkBg(ctx, c)
+                    else -> setToolIcon(ctx, c)
                 }
                 picking = 0
             }

@@ -1702,10 +1702,15 @@ private suspend fun apiBalance(
     base: String,
     device: String,
     token: String,
-    model: String
+    model: String,
+    provider: String
 ): JSONObject = withContext(Dispatchers.IO) {
     val req = Request.Builder()
-        .url(base.trimEnd('/') + "/api/balance?model=" + model)
+        .url(
+            base.trimEnd('/') + "/api/balance?model=" +
+                java.net.URLEncoder.encode(model, "UTF-8") +
+                "&provider=" + java.net.URLEncoder.encode(provider, "UTF-8")
+        )
         .header("X-Device-Id", device)
         .header("X-Token", token)
         .get()
@@ -6167,9 +6172,10 @@ private fun ProfilePanel(
         if (!balBusy) {
             balBusy = true
             val qm = persona
+            val qp = selectedProvider.ifEmpty { getProviderId(ctx, persona) }
             scope.launch {
                 val res = try {
-                    balToText(apiBalance(url, device, token, qm))
+                    balToText(apiBalance(url, device, token, qm, qp))
                 } catch (e: Exception) {
                     "查询失败：" + (e.message ?: e.javaClass.simpleName)
                 }

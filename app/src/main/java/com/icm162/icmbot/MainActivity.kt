@@ -2037,6 +2037,24 @@ private suspend fun apiHealth(base: String): String = withContext(Dispatchers.IO
     }
 }
 
+private suspend fun fetchLatestApk(
+    base: String,
+    device: String,
+    token: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/apk/latest")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        JSONObject(s)
+    }
+}
+
 // ---------------- UI ----------------
 
 class MainActivity : ComponentActivity() {
@@ -5819,13 +5837,11 @@ fun SettingsPanel(
         }
         Spacer(Modifier.height(12.dp))
 
-        Text(
-            "当前版本 " + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + "）",
-            color = FaintText,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(start = 4.dp)
-        )
-        Spacer(Modifier.height(8.dp))
+        var chkBusy by remember { mutableStateOf(false) }
+        var chkStatus by remember { mutableStateOf("未查询") }
+        var chkDialog by remember { mutableStateOf(0) }
+        var chkNewTag by remember { mutableStateOf("") }
+        var chkNewNotes by remember { mutableStateOf("") }
         var updBusy by remember { mutableStateOf(false) }
         var updOpen by remember { mutableStateOf(false) }
         var updText by remember { mutableStateOf("") }
@@ -5878,6 +5894,69 @@ fun SettingsPanel(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF111A24))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "当前 v" + BuildConfig.VERSION_CODE,
+                color = TextColor,
+                fontSize = 14.sp
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(chkStatus, color = FaintText, fontSize = 12.sp)
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                enabled = !chkBusy,
+                onClick = {
+                    chkBusy = true
+                    chkStatus = "查询中…"
+                    scope.launch {
+                        try {
+                            val json = fetchLatestApk(url, dev, tok)
+                            if (!json.optBoolean("ok", false)) {
+                                chkStatus = "查询失败"
+                            } else {
+                                val code = json.optInt("code", 0)
+                                val rawTag = json.optString("tag", "")
+                                val tag = if (rawTag.isBlank()) "v$code"
+                                else if (rawTag.startsWith("v") || rawTag.startsWith("V")) rawTag
+                                else "v$rawTag"
+                                if (code > BuildConfig.VERSION_CODE) {
+                                    chkNewTag = tag
+                                    chkNewNotes = json.optString("notes", "")
+                                    chkStatus = "发现新版本 $tag"
+                                    chkDialog = 1
+                                } else {
+                                    chkStatus = "已是最新"
+                                    chkDialog = 2
+                                }
+                            }
+                        } catch (e: Exception) {
+                            chkStatus = "查询失败"
+                        }
+                        chkBusy = false
+                    }
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp)
+            ) {
+                if (chkBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = Accent,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text("刷新", color = Accent, fontSize = 13.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF111A24))
                 .onGloballyPositioned { updHeaderRef[0] = it }
                 .clickable(enabled = !updBusy) {
                     if (!updBusy) {
@@ -5892,7 +5971,7 @@ fun SettingsPanel(
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("检查更新", color = TextColor, fontSize = 14.sp)
+            Text("从其他来源下载", color = TextColor, fontSize = 14.sp)
             if (updText.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -5910,7 +5989,7 @@ fun SettingsPanel(
                     strokeWidth = 2.dp
                 )
             } else {
-                Text(if (updOpen) "收起 ﹀" else "选来源 ﹀", color = Accent, fontSize = 13.sp)
+                Text(if (updOpen) "收起 ﹀" else "展开 ﹀", color = Accent, fontSize = 13.sp)
             }
         }
         if (updOpen && !updBusy) {
@@ -5986,6 +6065,59 @@ fun SettingsPanel(
                 progress = { updProgress },
                 modifier = Modifier.fillMaxWidth(),
                 color = Accent
+            )
+        }
+        if (chkDialog == 1) {
+            AlertDialog(
+                onDismissRequest = { chkDialog = 0 },
+                containerColor = Color(0xFF16202B),
+                title = { Text("发现新版本 $chkNewTag", color = TextColor, fontSize = 16.sp) },
+                text = {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (chkNewNotes.isBlank()) {
+                            Text("无更新说明", color = FaintText, fontSize = 13.sp)
+                        } else {
+                            MdText(chkNewNotes, TextColor, 13f)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        chkDialog = 0
+                        startUpdate(UPDATE_LATEST, false)
+                    }) {
+                        Text("更新到 $chkNewTag", color = Accent)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { chkDialog = 0 }) {
+                        Text("取消", color = FaintText)
+                    }
+                }
+            )
+        }
+        if (chkDialog == 2) {
+            AlertDialog(
+                onDismissRequest = { chkDialog = 0 },
+                containerColor = Color(0xFF16202B),
+                title = { Text("已是最新版本", color = TextColor, fontSize = 16.sp) },
+                text = {
+                    Text(
+                        "当前版本 v" + BuildConfig.VERSION_CODE + " 已是最新",
+                        color = TextColor,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { chkDialog = 0 }) {
+                        Text("确定", color = Accent)
+                    }
+                }
             )
         }
         Spacer(Modifier.height(12.dp))

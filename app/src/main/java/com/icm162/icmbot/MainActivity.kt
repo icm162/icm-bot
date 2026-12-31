@@ -1411,7 +1411,18 @@ private val SSE_HTTP: OkHttpClient by lazy {
         .build()
 }
 
-private data class SseEvent(val id: Long, val text: String, val kind: String)
+private data class SseEvent(
+    val id: Long,
+    val text: String,
+    val kind: String,
+    val images: List<String> = emptyList()
+)
+
+private fun sseImageUrl(base: String, raw: String): String {
+    val u = raw.trim()
+    if (u.startsWith("http://") || u.startsWith("https://") || u.startsWith("file://")) return u
+    return base.trimEnd('/') + if (u.startsWith("/")) u else "/$u"
+}
 
 private fun sseLastIdKey(base: String): String =
     "sse_last_event_id_" + base.trimEnd('/').hashCode()
@@ -1462,7 +1473,15 @@ private suspend fun sseStream(
                         val id = o.optLong("id", fallback).let { if (it > 0) it else fallback }
                         val text = o.optString("text", "")
                         val kind = o.optString("kind", "")
-                        if (text.isNotEmpty()) onEvent(SseEvent(id, text, kind))
+                        val imgArr = o.optJSONArray("images")
+                        val images = ArrayList<String>(imgArr?.length() ?: 0)
+                        if (imgArr != null) {
+                            for (i in 0 until imgArr.length()) {
+                                val u = imgArr.optString(i, "")
+                                if (u.isNotBlank()) images.add(u)
+                            }
+                        }
+                        if (text.isNotEmpty() || images.isNotEmpty()) onEvent(SseEvent(id, text, kind, images))
                         continue
                     }
                     if (line.startsWith(":")) continue
@@ -1479,76 +1498,6 @@ private suspend fun sseStream(
         }
     } finally {
         handle?.dispose()
-    }
-}
-
-// ---------------- 网关收件箱（/api/push 主动推送） ----------------
-
-private const val INBOX_POLL_MS = 5000L
-
-private data class InboxItem(
-    val id: Long,
-    val ts: Long,
-    val text: String,
-    val images: List<String>
-)
-
-private fun inboxLastIdKey(base: String): String =
-    "inbox_last_id_" + base.trimEnd('/').hashCode()
-
-// -1 表示还没初始化：第一次拉到只记当前最新 id，不重放历史
-private fun getInboxLastId(ctx: Context, base: String): Long =
-    sp(ctx).getLong(inboxLastIdKey(base), -1L)
-
-private fun setInboxLastId(ctx: Context, base: String, id: Long) {
-    sp(ctx).edit().putLong(inboxLastIdKey(base), id).apply()
-}
-
-private fun inboxImageUrl(base: String, raw: String): String {
-    val u = raw.trim()
-    if (u.startsWith("http://") || u.startsWith("https://") || u.startsWith("file://")) return u
-    return base.trimEnd('/') + if (u.startsWith("/")) u else "/$u"
-}
-
-private suspend fun apiInbox(
-    base: String,
-    device: String,
-    token: String,
-    since: Long
-): List<InboxItem> = withContext(Dispatchers.IO) {
-    val req = Request.Builder()
-        .url(base.trimEnd('/') + "/api/inbox?since=" + since)
-        .header("X-Device-Id", device)
-        .header("X-Token", token)
-        .get()
-        .build()
-    POLL_HTTP.newCall(req).execute().use { resp ->
-        val s = resp.body?.string() ?: ""
-        if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} $s")
-        val json = JSONObject(s)
-        if (!json.optBoolean("ok", false)) throw RuntimeException(json.optString("error", "failed"))
-        val arr = json.optJSONArray("items") ?: JSONArray()
-        val out = ArrayList<InboxItem>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optLong("id", 0L)
-            if (id <= 0) continue
-            val imgs = o.optJSONArray("images") ?: JSONArray()
-            val list = ArrayList<String>(imgs.length())
-            for (j in 0 until imgs.length()) {
-                val u = imgs.optString(j, "")
-                if (u.isNotBlank()) list.add(u)
-            }
-            out.add(
-                InboxItem(
-                    id = id,
-                    ts = o.optLong("ts", 0L),
-                    text = o.optString("text", ""),
-                    images = list
-                )
-            )
-        }
-        out.sortedBy { it.id }
     }
 }
 
@@ -2249,9 +2198,14 @@ fun App() {
                                     onConnected = { backoff = 3000L },
                                     onEvent = { ev ->
                                         if (!(ev.id > 0 && ev.id <= lastId)) {
-                                            val m = runCatching {
-                                                withContext(Dispatchers.IO) { db.insert("bot", ev.text) }
-                                            }.getOrNull()
+                                            val isMsg = ev.kind == "message"
+                                            val text = if (isMsg) ev.text.trim() else ev.text
+                                            val imgs = if (isMsg) ev.images.map { sseImageUrl(url, it) } else emptyList()
+                                            val m = if (text.isNotEmpty() || imgs.isNotEmpty()) runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    db.insert("bot", text, encodeImages(imgs))
+                                                }
+                                            }.getOrNull() else null
                                             if (m != null) {
                                                 if (ev.id > 0) {
                                                     lastId = ev.id
@@ -2284,79 +2238,6 @@ fun App() {
             val stop: () -> Unit = {
                 connJob?.cancel()
                 connJob = null
-            }
-            val observer = LifecycleEventObserver { _, event ->
-                when (event) {
-                    Lifecycle.Event.ON_RESUME -> start()
-                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> stop()
-                    else -> {}
-                }
-            }
-            lifecycle.addObserver(observer)
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
-            onDispose {
-                lifecycle.removeObserver(observer)
-                stop()
-            }
-        }
-    }
-    // 前台轮询网关收件箱：网关 /api/push 塞进来的文字/图片每 5 秒拉一次
-    DisposableEffect(lifecycle, url, device, token, db, model) {
-        if (url.isBlank() || device.isBlank() || token.isBlank()) {
-            onDispose { }
-        } else {
-            var pollJob: Job? = null
-            val start: () -> Unit = {
-                if (pollJob == null || pollJob?.isActive != true) {
-                    pollJob = scope.launch {
-                        while (isActive) {
-                            try {
-                                var lastId = getInboxLastId(ctx, url)
-                                if (lastId < 0) {
-                                    // 首次只记当前最新 id，历史不重放
-                                    val items = apiInbox(url, device, token, 0L)
-                                    val maxId = items.maxOfOrNull { it.id } ?: 0L
-                                    setInboxLastId(ctx, url, maxId)
-                                } else {
-                                    val items = apiInbox(url, device, token, lastId)
-                                    for (it in items) {
-                                        if (it.id <= lastId) continue
-                                        val text = it.text.trim()
-                                        val imgs = it.images.map { raw -> inboxImageUrl(url, raw) }
-                                        if (text.isNotEmpty() || imgs.isNotEmpty()) {
-                                            val m = withContext(Dispatchers.IO) {
-                                                db.insert("bot", text, encodeImages(imgs))
-                                            }
-                                            lastId = it.id
-                                            setInboxLastId(ctx, url, lastId)
-                                            withContext(Dispatchers.Main) {
-                                                if (appModel.value == model) {
-                                                    val wasBottom = atBottom
-                                                    msgs = msgs + m
-                                                    if (!wasBottom) unreadCount += 1
-                                                    bottomTick++
-                                                }
-                                            }
-                                        } else {
-                                            lastId = it.id
-                                            setInboxLastId(ctx, url, lastId)
-                                        }
-                                    }
-                                }
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                // 网络失败静默忽略，下一轮接着拉
-                            }
-                            if (!isActive) break
-                            delay(INBOX_POLL_MS)
-                        }
-                    }
-                }
-            }
-            val stop: () -> Unit = {
-                pollJob?.cancel()
-                pollJob = null
             }
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {

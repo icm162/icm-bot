@@ -590,12 +590,17 @@ private fun loadProfileForModel(ctx: Context, model: String) {
     appBotName.value = getBotName(ctx, model)
     appBotSub.value = getBotSub(ctx, model)
     appAvatarPath.value = getBotAvatar(ctx, model)
-    appAccent.value = Color(iconOf(ctx, model))
-    appTheme.value = Color(themeOf(ctx, model))
-    appUserBubble.value = Color(userBubbleOf(ctx, model))
-    appBotBubble.value = Color(botBubbleOf(ctx, model))
-    appThinkBg.value = Color(thinkBgOf(ctx, model))
+    applyThemeColor(themeOf(ctx, model))
     appToolIcon.value = Color(toolIconOf(ctx, model))
+}
+
+// 只保存主题色，图标色/气泡/思考框都由主题色按固定公式派生
+private fun applyThemeColor(theme: Int) {
+    appTheme.value = Color(theme)
+    appAccent.value = Color(deriveIconColor(theme))
+    appUserBubble.value = Color(deriveUserBubble(theme))
+    appBotBubble.value = Color(deriveBotBubble(theme))
+    appThinkBg.value = Color(deriveThinkBg(theme))
 }
 
 // 每个模型一套图标色和主题色，默认值
@@ -616,22 +621,73 @@ private fun darkenTheme(c: Int): Int {
     return android.graphics.Color.HSVToColor(hsv)
 }
 
-// 思考框背景：更深一档，仍保留色相和饱和度
-private fun darkenThink(c: Int): Int {
-    val hsv = FloatArray(3)
-    android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv)
-    hsv[2] = hsv[2].coerceIn(0.18f, 0.30f)
-    return android.graphics.Color.HSVToColor(hsv)
+// WCAG 相对亮度 / 对比度
+private fun relativeLuminance(c: Int): Double {
+    fun lin(v: Int): Double {
+        val s = v / 255.0
+        return if (s <= 0.03928) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * lin((c shr 16) and 0xFF) + 0.7152 * lin((c shr 8) and 0xFF) + 0.0722 * lin(c and 0xFF)
 }
+
+private fun contrast(a: Int, b: Int): Double {
+    val la = relativeLuminance(a)
+    val lb = relativeLuminance(b)
+    val hi = maxOf(la, lb)
+    val lo = minOf(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+}
+
+private fun mixColorInt(a: Int, b: Int, t: Float): Int {
+    val m = mixColor(Color(a), Color(b), t)
+    return android.graphics.Color.argb(
+        (m.alpha * 255f).roundToInt(),
+        (m.red * 255f).roundToInt(),
+        (m.green * 255f).roundToInt(),
+        (m.blue * 255f).roundToInt()
+    )
+}
+
+// 图标色：色相/饱和度不动，明度从 0.45 往上找第一个与顶栏对比度够的，再不够就给纯白
+private fun deriveIconColor(theme: Int): Int {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(theme or 0xFF000000.toInt(), hsv)
+    val bar = mixColorInt(0xFF141A21.toInt(), theme or 0xFF000000.toInt(), 0.42f)
+    var i = 0
+    while (true) {
+        val v = 0.45f + 0.02f * i
+        if (v > 1.0f + 1e-4f) break
+        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], hsv[1], v)) or 0xFF000000.toInt()
+        if (contrast(c, bar) >= 4.5) return c
+        i++
+    }
+    return 0xFFFFFFFF.toInt()
+}
+
+// 气泡/思考框：按比例压低饱和度，再从起始明度往下找对比度够的
+private fun deriveDarkColor(theme: Int, satScale: Float, startV: Float, minV: Float, textOf: (Int) -> Int): Int {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(theme or 0xFF000000.toInt(), hsv)
+    val s = hsv[1] * satScale
+    var v = startV
+    while (true) {
+        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], s, v)) or 0xFF000000.toInt()
+        if (contrast(textOf(c), c) >= 4.5 || v <= minV) return c
+        v = (v - 0.02f).coerceAtLeast(minV)
+    }
+}
+
+private fun deriveUserBubble(theme: Int): Int =
+    deriveDarkColor(theme, 0.8f, 0.35f, 0.08f) { 0xFFE3EAF2.toInt() }
+
+private fun deriveBotBubble(theme: Int): Int =
+    deriveDarkColor(theme, 0.25f, 0.18f, 0.08f) { 0xFFE3EAF2.toInt() }
+
+private fun deriveThinkBg(theme: Int): Int =
+    deriveDarkColor(theme, 0.4f, 0.15f, 0.08f) { bg -> mixColorInt(bg, 0xFFFFFFFF.toInt(), 0.72f) }
 
 private fun iconOf(ctx: Context, model: String = appModel.value): Int =
-    sp(ctx).getInt(pKey("accent", model), defaultAccentOf(model))
-
-private fun setIcon(ctx: Context, c: Int, model: String = appModel.value) {
-    val v = c or 0xFF000000.toInt()
-    sp(ctx).edit().putInt(pKey("accent", model), v).apply()
-    if (model == appModel.value) appAccent.value = Color(v)
-}
+    deriveIconColor(themeOf(ctx, model))
 
 private fun toolIconOf(ctx: Context, model: String = appModel.value): Int =
     sp(ctx).getInt(pKey("toolIcon", model), 0xFFF0B27A.toInt())
@@ -648,35 +704,17 @@ private fun themeOf(ctx: Context, model: String = appModel.value): Int =
 private fun setTheme(ctx: Context, c: Int, model: String = appModel.value) {
     val v = darkenTheme(c)
     sp(ctx).edit().putInt(pKey("theme", model), v).apply()
-    if (model == appModel.value) appTheme.value = Color(v)
+    if (model == appModel.value) applyThemeColor(v)
 }
 
 private fun userBubbleOf(ctx: Context, model: String = appModel.value): Int =
-    sp(ctx).getInt(pKey("bubbleUser", model), 0xFF1F3F63.toInt())
-
-private fun setUserBubble(ctx: Context, c: Int, model: String = appModel.value) {
-    val v = c or 0xFF000000.toInt()
-    sp(ctx).edit().putInt(pKey("bubbleUser", model), v).apply()
-    if (model == appModel.value) appUserBubble.value = Color(v)
-}
+    deriveUserBubble(themeOf(ctx, model))
 
 private fun thinkBgOf(ctx: Context, model: String = appModel.value): Int =
-    sp(ctx).getInt(pKey("thinkBg", model), darkenThink(defaultAccentOf(model)))
-
-private fun setThinkBg(ctx: Context, c: Int, model: String = appModel.value) {
-    val v = c or 0xFF000000.toInt()
-    sp(ctx).edit().putInt(pKey("thinkBg", model), v).apply()
-    if (model == appModel.value) appThinkBg.value = Color(v)
-}
+    deriveThinkBg(themeOf(ctx, model))
 
 private fun botBubbleOf(ctx: Context, model: String = appModel.value): Int =
-    sp(ctx).getInt(pKey("bubbleBot", model), 0xFF1C242E.toInt())
-
-private fun setBotBubble(ctx: Context, c: Int, model: String = appModel.value) {
-    val v = c or 0xFF000000.toInt()
-    sp(ctx).edit().putInt(pKey("bubbleBot", model), v).apply()
-    if (model == appModel.value) appBotBubble.value = Color(v)
-}
+    deriveBotBubble(themeOf(ctx, model))
 
 private fun getBotName(ctx: Context, model: String = appModel.value): String =
     sp(ctx).getString(pKey("botName", model), "") ?: ""
@@ -6469,7 +6507,7 @@ private fun ProfilePanel(
     var firstTs by remember { mutableStateOf(0L) }
     var editing by remember { mutableStateOf(0) }
     var editText by remember { mutableStateOf("") }
-    var picking by remember { mutableStateOf(0) } // 1=主题色 2=图标色 3=我的气泡 4=AI气泡 5=思考框 6=功能图标
+    var picking by remember { mutableStateOf(0) } // 1=主题色 2=功能图标
     var colorMenu by remember { mutableStateOf(false) }
     var personaOpen by remember { mutableStateOf(false) }
     var personaText by remember { mutableStateOf("") }
@@ -6706,7 +6744,7 @@ private fun ProfilePanel(
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xFF111A24))
             ) {
-                ProfileColorRow("颜色", "背景、图标、我的气泡、AI 气泡", ThemeColor) { colorMenu = true }
+                ProfileColorRow("颜色", "主题色与本地功能图标", ThemeColor) { colorMenu = true }
                 PersonaRow(personaName) {
                     personaOpen = true
                     personaMsg = ""
@@ -7208,29 +7246,13 @@ private fun ProfilePanel(
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF111A24))
                 ) {
-                    ColorPickRow("主题颜色", "聊天和标题栏背景", ThemeColor) {
+                    ColorPickRow("主题颜色", "聊天和标题栏背景，图标色/气泡/思考框自动配色", ThemeColor) {
                         colorMenu = false
                         picking = 1
                     }
-                    ColorPickRow("图标颜色", "按钮和图标", Accent) {
-                        colorMenu = false
-                        picking = 2
-                    }
-                    ColorPickRow("我的气泡", "自己发的消息", UserBubble) {
-                        colorMenu = false
-                        picking = 3
-                    }
-                    ColorPickRow("AI 气泡", "她发的消息", BotBubble) {
-                        colorMenu = false
-                        picking = 4
-                    }
-                    ColorPickRow("思考框/按钮", "思考框和展开按钮背景", ThinkBg) {
-                        colorMenu = false
-                        picking = 5
-                    }
                     ColorPickRow("本地功能图标", "本地功能菜单的图标颜色（默认淡橙）", ToolIconColor) {
                         colorMenu = false
-                        picking = 6
+                        picking = 2
                     }
                 }
             }
@@ -7239,22 +7261,8 @@ private fun ProfilePanel(
 
     if (picking != 0) {
         val isTheme = picking == 1
-        val title = when (picking) {
-            1 -> "主题颜色"
-            2 -> "图标颜色"
-            3 -> "我的气泡"
-            4 -> "AI 气泡"
-            5 -> "思考框/按钮"
-            else -> "本地功能图标"
-        }
-        val initial = when (picking) {
-            1 -> themeOf(ctx, appModel.value)
-            2 -> iconOf(ctx, appModel.value)
-            3 -> userBubbleOf(ctx, appModel.value)
-            4 -> botBubbleOf(ctx, appModel.value)
-            5 -> thinkBgOf(ctx, appModel.value)
-            else -> toolIconOf(ctx, appModel.value)
-        }
+        val title = if (isTheme) "主题颜色" else "本地功能图标"
+        val initial = if (isTheme) themeOf(ctx, appModel.value) else toolIconOf(ctx, appModel.value)
         ColorPickerDialog(
             title = title,
             hint = if (isTheme) "当背景用，会自动压暗" else "",
@@ -7262,25 +7270,12 @@ private fun ProfilePanel(
             clampForBg = isTheme,
             onDismiss = { picking = 0 },
             onReset = {
-                when (picking) {
-                    1 -> setTheme(ctx, defaultAccentOf(appModel.value))
-                    2 -> setIcon(ctx, defaultAccentOf(appModel.value))
-                    3 -> setUserBubble(ctx, 0xFF1F3F63.toInt())
-                    4 -> setBotBubble(ctx, 0xFF1C242E.toInt())
-                    5 -> setThinkBg(ctx, darkenThink(defaultAccentOf(appModel.value)))
-                    else -> setToolIcon(ctx, 0xFFF0B27A.toInt())
-                }
+                if (picking == 1) setTheme(ctx, defaultAccentOf(appModel.value))
+                else setToolIcon(ctx, 0xFFF0B27A.toInt())
                 picking = 0
             },
             onPick = { c ->
-                when (picking) {
-                    1 -> setTheme(ctx, c)
-                    2 -> setIcon(ctx, c)
-                    3 -> setUserBubble(ctx, c)
-                    4 -> setBotBubble(ctx, c)
-                    5 -> setThinkBg(ctx, c)
-                    else -> setToolIcon(ctx, c)
-                }
+                if (picking == 1) setTheme(ctx, c) else setToolIcon(ctx, c)
                 picking = 0
             }
         )

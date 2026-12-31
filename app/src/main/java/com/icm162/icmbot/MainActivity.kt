@@ -1656,6 +1656,48 @@ private suspend fun apiPersonaSet(
     }
 }
 
+private suspend fun apiPersonasList(
+    base: String,
+    device: String,
+    token: String,
+    model: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/personas?model=" + java.net.URLEncoder.encode(model, "UTF-8"))
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .get()
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        JSONObject(s)
+    }
+}
+
+private suspend fun apiPersonaSelect(
+    base: String,
+    device: String,
+    token: String,
+    model: String,
+    personaId: String
+): JSONObject = withContext(Dispatchers.IO) {
+    val body = JSONObject().put("model", model).put("persona_id", personaId)
+        .toString()
+        .toRequestBody("application/json".toMediaType())
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/persona/select")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .post(body)
+        .build()
+    HTTP.newCall(req).execute().use { r ->
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code} $s")
+        JSONObject(s)
+    }
+}
+
 private suspend fun apiBalance(
     base: String,
     device: String,
@@ -6055,6 +6097,10 @@ private fun ProfilePanel(
     var personaName by remember { mutableStateOf("") }
     var personaMsg by remember { mutableStateOf("") }
     var personaBusy by remember { mutableStateOf(false) }
+    var personaList by remember { mutableStateOf(listOf<Pair<String, String>>()) }
+    var personaCurId by remember { mutableStateOf("") }
+    var personaCurName by remember { mutableStateOf("") }
+    var personaMenuOpen by remember { mutableStateOf(false) }
     var balText by remember(persona) {
         mutableStateOf(getBal(ctx, persona).ifEmpty { "还没查过，点右边" })
     }
@@ -6076,13 +6122,13 @@ private fun ProfilePanel(
     // 一进 profile 就把当前人格的提示词拉回来
     LaunchedEffect(persona) {
         try {
-            val j = apiPersonaGet(url, device, token, persona, persona)
+            val j = apiPersonaGet(url, device, token, persona)
             if (j.optBoolean("ok")) {
-                personaName = j.optString("name").ifEmpty { botNameOf(ctx, persona) }
                 personaText = j.optString("system_prompt")
             }
         } catch (_: Exception) {
         }
+        personaName = botNameOf(ctx, persona)
     }
     LaunchedEffect(modelOpen, modelReload) {
         if (!modelOpen) return@LaunchedEffect
@@ -6285,18 +6331,51 @@ private fun ProfilePanel(
                     personaOpen = true
                     personaMsg = ""
                     personaText = ""
+                    personaList = emptyList()
+                    personaCurId = ""
+                    personaCurName = ""
+                    personaMenuOpen = false
                     personaBusy = true
                     scope.launch {
                         try {
-                            val j = apiPersonaGet(url, device, token, persona, persona)
-                            if (j.optBoolean("ok")) {
-                                personaName = j.optString("name").ifEmpty { botNameOf(ctx, persona) }
-                                personaText = j.optString("system_prompt")
+                            val lj = apiPersonasList(url, device, token, persona)
+                            if (lj.optBoolean("ok")) {
+                                val arr = lj.optJSONArray("personas") ?: JSONArray()
+                                val list = ArrayList<Pair<String, String>>()
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val pid = o.optString("persona_id")
+                                    if (pid.isEmpty()) continue
+                                    list.add(pid to o.optString("name").ifEmpty { pid })
+                                }
+                                personaList = list
+                                val boundId = lj.optString("bound")
+                                val cur = if (boundId.isNotEmpty()) {
+                                    list.firstOrNull { it.first == boundId }
+                                } else null
+                                personaCurId = boundId.ifEmpty { cur?.first ?: list.firstOrNull()?.first ?: "" }
+                                personaCurName = cur?.second ?: ""
                             } else {
-                                personaMsg = j.optString("error", "读取失败")
+                                personaMsg = lj.optString("error", "读取人格库失败")
                             }
                         } catch (e: Exception) {
                             personaMsg = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+                        }
+                        if (personaMsg.isEmpty()) {
+                            try {
+                                val j = apiPersonaGet(url, device, token, persona)
+                                if (j.optBoolean("ok")) {
+                                    personaText = j.optString("system_prompt")
+                                    val nm = j.optString("name")
+                                    if (nm.isNotEmpty()) personaCurName = nm
+                                    val pid = j.optString("persona_id")
+                                    if (personaCurId.isEmpty() && pid.isNotEmpty()) personaCurId = pid
+                                } else {
+                                    personaMsg = j.optString("error", "读取失败")
+                                }
+                            } catch (e: Exception) {
+                                personaMsg = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+                            }
                         }
                         personaBusy = false
                     }
@@ -6407,7 +6486,7 @@ private fun ProfilePanel(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (personaName.isEmpty()) "人格设定" else "人格设定 · $personaName",
+                        if (personaCurName.isEmpty()) "人格设定" else "人格设定 · $personaCurName",
                         color = TextColor,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -6422,6 +6501,94 @@ private fun ProfilePanel(
                             .clickable(enabled = !personaBusy) { personaOpen = false }
                             .padding(6.dp)
                     )
+                }
+                Spacer(Modifier.height(6.dp))
+                Box {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !personaBusy && personaList.isNotEmpty()) {
+                                personaMenuOpen = true
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "人格：" + personaCurName.ifEmpty { "未选择" } + " ▾",
+                            color = Accent,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 260.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = personaMenuOpen,
+                        onDismissRequest = { personaMenuOpen = false },
+                        properties = PopupProperties(focusable = false),
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = Color(0xFF1B2430),
+                        tonalElevation = 0.dp,
+                        shadowElevation = 10.dp,
+                        border = BorderStroke(1.dp, Color(0xFF2E3A48))
+                    ) {
+                        BackHandler(enabled = personaMenuOpen) { personaMenuOpen = false }
+                        personaList.forEach { (pid, nm) ->
+                            val on = pid == personaCurId
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        nm + if (on) "  ✓" else "",
+                                        color = if (on) Accent else TextColor,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                modifier = Modifier.height(44.dp),
+                                onClick = {
+                                    personaMenuOpen = false
+                                    if (pid != personaCurId) {
+                                        personaBusy = true
+                                        personaMsg = "切换中…"
+                                        scope.launch {
+                                            try {
+                                                val sj = apiPersonaSelect(url, device, token, persona, pid)
+                                                if (sj.optBoolean("ok")) {
+                                                    personaCurId = pid
+                                                    val j = apiPersonaGet(url, device, token, persona)
+                                                    if (j.optBoolean("ok")) {
+                                                        personaText = j.optString("system_prompt")
+                                                        personaCurName = j.optString("name").ifEmpty { nm }
+                                                        personaMsg = "已切到「$personaCurName」"
+                                                    } else {
+                                                        personaCurName = nm
+                                                        personaMsg = j.optString("error", "读取失败")
+                                                    }
+                                                } else {
+                                                    personaMsg = sj.optString("error", "切换失败")
+                                                }
+                                            } catch (e: Exception) {
+                                                personaMsg = "切换失败：" + (e.message ?: e.javaClass.simpleName)
+                                            }
+                                            personaBusy = false
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                if (personaBusy && personaMsg.isEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            color = Accent,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("加载中…", color = FaintText, fontSize = 12.sp)
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -6458,10 +6625,12 @@ private fun ProfilePanel(
                             scope.launch {
                                 try {
                                     val j = apiPersonaSet(
-                                        url, device, token, persona, personaText, persona
+                                        url, device, token, persona, personaText
                                     )
                                     if (j.optBoolean("ok")) {
-                                        personaMsg = "已同步到服务器「$persona」（${j.optInt("length")} 字）"
+                                        val nm = personaCurName.ifEmpty { botNameOf(ctx, persona) }
+                                        val len = if (j.has("length")) j.optInt("length") else personaText.length
+                                        personaMsg = "已保存到「$nm」（$len 字）"
                                         personaBusy = false
                                     } else {
                                         personaMsg = j.optString("error", "保存失败")

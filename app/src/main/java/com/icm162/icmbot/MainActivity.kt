@@ -73,7 +73,13 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -162,6 +168,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -199,6 +206,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -207,6 +215,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.TextMeasurer
@@ -4500,6 +4509,200 @@ fun FloppyIcon(color: Color, modifier: Modifier = Modifier) {
     }
 }
 
+private fun fitZoomBase(boxW: Float, boxH: Float, aspect: Float?): Pair<Float, Float> {
+    if (boxW <= 0f || boxH <= 0f) return 0f to 0f
+    if (aspect == null || !aspect.isFinite() || aspect <= 0f) return boxW to boxH
+    return if (boxW / boxH > aspect) (boxH * aspect) to boxH else boxW to (boxW / aspect)
+}
+
+private fun zoomPanLimit(base: Float, box: Float, scale: Float): Float =
+    ((base * scale - box) / 2f).coerceAtLeast(0f)
+
+@Composable
+private fun ZoomableBox(
+    modifier: Modifier = Modifier,
+    aspect: Float? = null,
+    resetKey: Any? = null,
+    onTapWhenIdle: (() -> Unit)? = null,
+    content: @Composable (Modifier) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val aspectNow = rememberUpdatedState(aspect)
+    val onTapNow = rememberUpdatedState(onTapWhenIdle)
+    var scale by remember { mutableFloatStateOf(1f) }
+    var tx by remember { mutableFloatStateOf(0f) }
+    var ty by remember { mutableFloatStateOf(0f) }
+    var boxW by remember { mutableFloatStateOf(0f) }
+    var boxH by remember { mutableFloatStateOf(0f) }
+    var customActive by remember { mutableStateOf(false) }
+    var animJob by remember { mutableStateOf<Job?>(null) }
+    var tapJob by remember { mutableStateOf<Job?>(null) }
+
+    fun updateZoom(zoomChange: Float, panChange: Offset, centroid: Offset?) {
+        val s0 = scale
+        val raw = (s0 * zoomChange).coerceIn(1f, 5f)
+        val s1 = if (raw <= 1.001f) 1f else raw
+        val applied = if (s0 > 0f) s1 / s0 else 1f
+        val base = fitZoomBase(boxW, boxH, aspectNow.value)
+        val mx = zoomPanLimit(base.first, boxW, s1)
+        val my = zoomPanLimit(base.second, boxH, s1)
+        val nx: Float
+        val ny: Float
+        if (centroid != null && boxW > 0f && boxH > 0f) {
+            val cx = centroid.x - boxW / 2f
+            val cy = centroid.y - boxH / 2f
+            nx = cx - applied * (cx - tx) + panChange.x
+            ny = cy - applied * (cy - ty) + panChange.y
+        } else {
+            nx = tx * applied + panChange.x
+            ny = ty * applied + panChange.y
+        }
+        scale = s1
+        tx = nx.coerceIn(-mx, mx)
+        ty = ny.coerceIn(-my, my)
+    }
+
+    fun animateToScale(target: Float) {
+        animJob?.cancel()
+        animJob = scope.launch {
+            Animatable(scale).animateTo(target, tween(200)) {
+                scale = value
+                val base = fitZoomBase(boxW, boxH, aspectNow.value)
+                val mx = zoomPanLimit(base.first, boxW, value)
+                val my = zoomPanLimit(base.second, boxH, value)
+                tx = tx.coerceIn(-mx, mx)
+                ty = ty.coerceIn(-my, my)
+            }
+            scale = target
+            val base = fitZoomBase(boxW, boxH, aspectNow.value)
+            val mx = zoomPanLimit(base.first, boxW, target)
+            val my = zoomPanLimit(base.second, boxH, target)
+            tx = tx.coerceIn(-mx, mx)
+            ty = ty.coerceIn(-my, my)
+        }
+    }
+
+    LaunchedEffect(resetKey) {
+        animJob?.cancel()
+        tapJob?.cancel()
+        scale = 1f
+        tx = 0f
+        ty = 0f
+    }
+
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        if (!customActive) updateZoom(zoomChange, panChange, null)
+    }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .onSizeChanged {
+                boxW = it.width.toFloat()
+                boxH = it.height.toFloat()
+            }
+            .transformable(
+                state = transformState,
+                enabled = scale > 1.001f
+            )
+            .pointerInput(resetKey) {
+                var lastTapTime = 0L
+                var lastTapPos = Offset.Zero
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startPos = down.position
+                    val startTime = System.currentTimeMillis()
+                    val startZoomed = scale > 1.001f
+                    animJob?.cancel()
+                    tapJob?.cancel()
+                    tapJob = null
+                    var moved = false
+                    var multiTouch = false
+                    var pastSlop = false
+                    var zoomAcc = 1f
+                    var panAcc = Offset.Zero
+                    if (!startZoomed) customActive = true
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val changes = event.changes
+                            var pressed = 0
+                            for (c in changes) {
+                                if (c.pressed) pressed++
+                                if (!moved &&
+                                    (c.position - startPos).getDistance() > viewConfiguration.touchSlop
+                                ) {
+                                    moved = true
+                                }
+                            }
+                            if (pressed > 1) multiTouch = true
+                            if (!startZoomed) {
+                                val canceled = changes.any { it.isConsumed }
+                                if (!canceled && (pressed > 1 || pastSlop)) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    if (!pastSlop) {
+                                        zoomAcc *= zoomChange
+                                        panAcc += panChange
+                                        val cs = event.calculateCentroidSize(useCurrent = false)
+                                        if (abs(1f - zoomAcc) * cs > viewConfiguration.touchSlop ||
+                                            panAcc.getDistance() > viewConfiguration.touchSlop
+                                        ) {
+                                            pastSlop = true
+                                        }
+                                    }
+                                    if (pastSlop) {
+                                        updateZoom(
+                                            zoomChange,
+                                            panChange,
+                                            event.calculateCentroid(useCurrent = false)
+                                        )
+                                        for (c in changes) c.consume()
+                                    }
+                                }
+                            }
+                            if (pressed == 0) break
+                        }
+                    } finally {
+                        if (!startZoomed) customActive = false
+                    }
+                    if (!moved && !multiTouch) {
+                        val now = System.currentTimeMillis()
+                        val doubleMs = viewConfiguration.doubleTapTimeoutMillis
+                        val tapSlop = viewConfiguration.touchSlop * 4f
+                        val isDouble = now - lastTapTime <= doubleMs &&
+                            (startPos - lastTapPos).getDistance() <= tapSlop
+                        if (isDouble) {
+                            lastTapTime = 0L
+                            animateToScale(if (scale > 1.001f) 1f else 2f)
+                        } else if (now - startTime <= viewConfiguration.longPressTimeoutMillis) {
+                            lastTapTime = now
+                            lastTapPos = startPos
+                            if (onTapNow.value != null) {
+                                tapJob = scope.launch {
+                                    delay(doubleMs)
+                                    if (scale <= 1.001f) onTapNow.value?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        content(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = tx,
+                    translationY = ty
+                )
+        )
+    }
+}
+
 @Composable
 fun ImageViewer(
     images: List<String>,
@@ -4616,12 +4819,13 @@ fun ImageViewer(
                 state = pager,
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) { page ->
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .pointerInput(page) { detectTapGestures { onClose() } },
-                    contentAlignment = Alignment.Center
-                ) {
+                var imgAspect by remember(page) { mutableStateOf<Float?>(null) }
+                ZoomableBox(
+                    modifier = Modifier.fillMaxSize(),
+                    aspect = imgAspect,
+                    resetKey = cur,
+                    onTapWhenIdle = onClose
+                ) { layerMod ->
                     val u = images.getOrNull(page)
                     if (u != null) {
                         AsyncImage(
@@ -4629,7 +4833,15 @@ fun ImageViewer(
                             imageLoader = imageLoader,
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            onSuccess = { st ->
+                                val sz = st.painter.intrinsicSize
+                                val iw = sz.width
+                                val ih = sz.height
+                                if (iw.isFinite() && ih.isFinite() && iw > 0f && ih > 0f) {
+                                    imgAspect = iw / ih
+                                }
+                            },
+                            modifier = layerMod
                         )
                     }
                 }
@@ -5175,17 +5387,23 @@ fun VideoBar(url: String) {
                     .fillMaxSize()
                     .background(Color.Black)
             ) {
-                AndroidView(
-                    factory = { c ->
-                        PlayerView(c).apply {
-                            useController = true
-                            setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            this.player = player
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                ZoomableBox(
+                    modifier = Modifier.fillMaxSize(),
+                    aspect = ratio,
+                    resetKey = url
+                ) { layerMod ->
+                    AndroidView(
+                        factory = { c ->
+                            PlayerView(c).apply {
+                                useController = true
+                                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                this.player = player
+                            }
+                        },
+                        modifier = layerMod
+                    )
+                }
                 Row(
                     Modifier
                         .align(Alignment.TopEnd)

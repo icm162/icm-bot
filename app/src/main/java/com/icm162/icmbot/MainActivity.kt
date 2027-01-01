@@ -1460,10 +1460,12 @@ private suspend fun apiChatStart(
     model: String = "deepseek",
     provider: String = "",
     quoteImgs: List<String> = emptyList(),
-    quoteVideo: String? = null
+    quoteVideo: String? = null,
+    choiceId: Long = 0
 ): String = withContext(Dispatchers.IO) {
     val jb = JSONObject().put("text", text).put("mode", "async").put("model", model)
         .put("provider", provider)
+    if (choiceId > 0) jb.put("choice_id", choiceId)
     if (images.isNotEmpty()) {
         val arr = JSONArray()
         images.forEach { arr.put(JSONObject().put("data", it)) }
@@ -2786,6 +2788,7 @@ fun App() {
         dbNow: ChatDb,
         sendModel: String,
         userMsg: Msg,
+        choiceId: Long = 0,
         onStarted: (() -> Unit)? = null
     ) {
         val t = userMsg.text
@@ -2855,7 +2858,7 @@ fun App() {
                     val i = pending.indexOfFirst { it.key == key }
                     if (i >= 0) pending[i] = pending[i].copy(jobId = id)
                 }
-                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid) }
+                var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid, choiceId = choiceId) }
                 setJobId(jobId)
                 onStarted?.invoke()
                 var resubmit = 0
@@ -2876,7 +2879,7 @@ fun App() {
                             val raw = e.message ?: ""
                             if (raw.contains("HTTP 404") && resubmit < 2) {
                                 resubmit++
-                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid) }
+                                jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid, choiceId = choiceId) }
                                 setJobId(jobId)
                             } else if (!netRetryable(e) || retryN >= NET_RETRY_MAX) {
                                 throw e
@@ -3162,7 +3165,7 @@ fun App() {
                                         msgs = msgs + userMsg
                                         if (!wasBottom) unreadCount += 1
                                         bottomTick++
-                                        startSend(dbNow, sendModel, userMsg) {
+                                        startSend(dbNow, sendModel, userMsg, cid) {
                                             updateChoiceState(dbNow, sendModel, m.id, raw, "answered", optionText)
                                         }
                                     } else {
@@ -3420,7 +3423,7 @@ fun App() {
             msgs = msgs + userMsg
             if (!wasBottom) unreadCount += 1
             bottomTick++
-            startSend(dbNow, sendModel, userMsg)
+            startSend(dbNow, sendModel, userMsg, pendingLlmAns?.second ?: 0L)
             pendingLlmAns?.let { (targetMsg, _) ->
                 updateChoiceState(dbNow, sendModel, targetMsg.id, targetMsg.choice, "answered", raw)
             }

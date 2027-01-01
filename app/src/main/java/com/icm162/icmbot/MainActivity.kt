@@ -4921,6 +4921,23 @@ fun ToolIcon(m: MenuItem, imageLoader: ImageLoader, color: Color) {
     when {
         m.icon == "builtin:pick" -> PicIcon(color, Modifier.size(17.dp))
         m.icon == "builtin:xhs" -> XhsIcon(color, Modifier.size(15.dp, 12.dp))
+        m.icon.startsWith("text:") -> Box(
+            Modifier.size(17.dp).border(1.4.dp, color, RoundedCornerShape(4.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                m.icon.removePrefix("text:"),
+                color = color,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = TextAlign.Center,
+                style = TextStyle(
+                    fontSize = 8.sp,
+                    lineHeight = 8.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
+            )
+        }
         m.iconUrl.isNotEmpty() -> {
             val c = LocalContext.current
             AsyncImage(

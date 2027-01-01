@@ -862,7 +862,8 @@ data class Msg(
     val quoteVideo: String? = null,
     val cancelled: Boolean = false,
     val thinking: String? = null,
-    val hasThinking: Boolean = false
+    val hasThinking: Boolean = false,
+    val choice: String? = null
 )
 
 private fun parseImages(raw: String?): List<String> {
@@ -892,7 +893,7 @@ private fun dbNameOf(model: String): String =
     if (model == DEF_MODEL) DB_NAME else "chat_$model.db"
 
 internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
-    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 7) {
+    private val helper = object : SQLiteOpenHelper(ctx.applicationContext, dbNameOf(model), null, 8) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE msg(" +
@@ -908,7 +909,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                     "quote_img TEXT," +
                     "quote_video TEXT," +
                     "cancelled INTEGER NOT NULL DEFAULT 0," +
-                    "has_thinking INTEGER NOT NULL DEFAULT 0)"
+                    "has_thinking INTEGER NOT NULL DEFAULT 0," +
+                    "choice TEXT)"
             )
             db.execSQL("CREATE INDEX idx_msg_ts ON msg(id)")
             db.execSQL("CREATE TABLE IF NOT EXISTS think(msg_id INTEGER PRIMARY KEY, text TEXT NOT NULL, ts INTEGER NOT NULL)")
@@ -928,6 +930,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                 db.execSQL("ALTER TABLE msg ADD COLUMN has_thinking INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("CREATE TABLE IF NOT EXISTS think(msg_id INTEGER PRIMARY KEY, text TEXT NOT NULL, ts INTEGER NOT NULL)")
             }
+            if (old < 8) db.execSQL("ALTER TABLE msg ADD COLUMN choice TEXT")
         }
     }
 
@@ -950,6 +953,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             val iQVid = it.getColumnIndex("quote_video")
             val iCancel = it.getColumnIndex("cancelled")
             val iHasThink = it.getColumnIndex("has_thinking")
+            val iChoice = it.getColumnIndex("choice")
             fun str(i: Int): String? = if (i >= 0 && !it.isNull(i)) it.getString(i) else null
             while (it.moveToNext()) {
                 out.add(
@@ -966,7 +970,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
                         quoteImgs = str(iQImg),
                         quoteVideo = str(iQVid),
                         cancelled = iCancel >= 0 && it.getInt(iCancel) == 1,
-                        hasThinking = iHasThink >= 0 && it.getInt(iHasThink) == 1
+                        hasThinking = iHasThink >= 0 && it.getInt(iHasThink) == 1,
+                        choice = str(iChoice)
                     )
                 )
             }
@@ -990,7 +995,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         quoteImgs: String? = null,
         quoteVideo: String? = null,
         cancelled: Boolean = false,
-        thinking: String? = null
+        thinking: String? = null,
+        choice: String? = null
     ): Msg {
         val ts = System.currentTimeMillis()
         val th = thinking?.takeIf { it.isNotBlank() }
@@ -1006,6 +1012,7 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             put("quote_video", quoteVideo)
             put("cancelled", if (cancelled) 1 else 0)
             put("has_thinking", if (th != null) 1 else 0)
+            put("choice", choice)
         }
         val id = w.insert("msg", null, v)
         if (th != null) {
@@ -1027,7 +1034,8 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
             quoteVideo = quoteVideo,
             cancelled = cancelled,
             thinking = th,
-            hasThinking = th != null
+            hasThinking = th != null,
+            choice = choice
         )
     }
 
@@ -1055,6 +1063,15 @@ internal class ChatDb(ctx: Context, val model: String = DEF_MODEL) {
         w.update(
             "msg",
             ContentValues().apply { put("starred", if (starred) 1 else 0) },
+            "id=?",
+            arrayOf(id.toString())
+        )
+    }
+
+    fun setChoice(id: Long, choice: String?) {
+        w.update(
+            "msg",
+            ContentValues().apply { put("choice", choice) },
             "id=?",
             arrayOf(id.toString())
         )
@@ -1465,6 +1482,28 @@ private suspend fun apiChatStart(
     }
 }
 
+private suspend fun apiAnswer(
+    base: String,
+    device: String,
+    token: String,
+    choiceId: Long,
+    text: String
+): Boolean = withContext(Dispatchers.IO) {
+    val jb = JSONObject().put("choice_id", choiceId).put("text", text)
+    val body = jb.toString().toRequestBody("application/json".toMediaType())
+    val req = Request.Builder()
+        .url(base.trimEnd('/') + "/api/answer")
+        .header("X-Device-Id", device)
+        .header("X-Token", token)
+        .post(body)
+        .build()
+    HTTP.newCall(req).execute().use { resp ->
+        val s = resp.body?.string() ?: ""
+        if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} $s")
+        JSONObject(s).optBoolean("ok", false)
+    }
+}
+
 // ---------------- 前台 SSE 通知 ----------------
 
 private val SSE_HTTP: OkHttpClient by lazy {
@@ -1480,7 +1519,11 @@ private data class SseEvent(
     val id: Long,
     val text: String,
     val kind: String,
-    val images: List<String> = emptyList()
+    val images: List<String> = emptyList(),
+    val choiceId: Long = 0,
+    val options: List<String> = emptyList(),
+    val llm: Boolean = false,
+    val choiceOf: Long = 0
 )
 
 private fun sseImageUrl(base: String, raw: String): String {
@@ -1546,7 +1589,25 @@ private suspend fun sseStream(
                                 if (u.isNotBlank()) images.add(u)
                             }
                         }
-                        if (text.isNotEmpty() || images.isNotEmpty()) onEvent(SseEvent(id, text, kind, images))
+                        val choiceId = o.optLong("choice_id", 0L)
+                        val llm = o.optBoolean("llm", false)
+                        val choiceOf = o.optLong("choice_of", 0L)
+                        val optArr = o.optJSONArray("options")
+                        val options = ArrayList<String>(optArr?.length() ?: 0)
+                        if (optArr != null) {
+                            for (i in 0 until optArr.length()) {
+                                val s = optArr.optString(i, "")
+                                if (s.isNotEmpty()) options.add(s)
+                            }
+                        }
+                        if (text.isNotEmpty() || images.isNotEmpty() || kind == "choice") {
+                            onEvent(
+                                SseEvent(
+                                    id, text, kind, images,
+                                    choiceId, options, llm, choiceOf
+                                )
+                            )
+                        }
                         continue
                     }
                     if (line.startsWith(":")) continue
@@ -2323,25 +2384,43 @@ fun App() {
                                     onConnected = { backoff = 3000L },
                                     onEvent = { ev ->
                                         if (!(ev.id > 0 && ev.id <= lastId)) {
-                                            val isMsg = ev.kind == "message"
-                                            val text = if (isMsg) ev.text.trim() else ev.text
-                                            val imgs = if (isMsg) ev.images.map { sseImageUrl(url, it) } else emptyList()
-                                            val m = if (text.isNotEmpty() || imgs.isNotEmpty()) runCatching {
-                                                withContext(Dispatchers.IO) {
-                                                    db.insert("bot", text, encodeImages(imgs))
-                                                }
-                                            }.getOrNull() else null
-                                            if (m != null) {
+                                            if (ev.kind == "message" && ev.choiceOf > 0) {
+                                                // 老版本用的文本降级消息，新版跳过但照样推进 lastId
                                                 if (ev.id > 0) {
                                                     lastId = ev.id
                                                     withContext(Dispatchers.IO) { setSseLastId(ctx, url, ev.id) }
                                                 }
-                                                withContext(Dispatchers.Main) {
-                                                    if (appModel.value == model) {
-                                                        val wasBottom = atBottom
-                                                        msgs = msgs + m
-                                                        if (!wasBottom) unreadCount += 1
-                                                        bottomTick++
+                                            } else {
+                                                val isMsg = ev.kind == "message"
+                                                val isChoice = ev.kind == "choice"
+                                                val text = if (isMsg) ev.text.trim() else ev.text
+                                                val imgs = if (isMsg) ev.images.map { sseImageUrl(url, it) } else emptyList()
+                                                val choiceJson = if (isChoice) {
+                                                    JSONObject()
+                                                        .put("id", ev.choiceId)
+                                                        .put("options", JSONArray(ev.options))
+                                                        .put("llm", ev.llm)
+                                                        .put("state", "pending")
+                                                        .put("chosen", "")
+                                                        .toString()
+                                                } else null
+                                                val m = if (text.isNotEmpty() || imgs.isNotEmpty() || isChoice) runCatching {
+                                                    withContext(Dispatchers.IO) {
+                                                        db.insert("bot", text, encodeImages(imgs), choice = choiceJson)
+                                                    }
+                                                }.getOrNull() else null
+                                                if (m != null) {
+                                                    if (ev.id > 0) {
+                                                        lastId = ev.id
+                                                        withContext(Dispatchers.IO) { setSseLastId(ctx, url, ev.id) }
+                                                    }
+                                                    withContext(Dispatchers.Main) {
+                                                        if (appModel.value == model) {
+                                                            val wasBottom = atBottom
+                                                            msgs = msgs + m
+                                                            if (!wasBottom) unreadCount += 1
+                                                            bottomTick++
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2644,8 +2723,28 @@ fun App() {
         return
     }
 
+    fun updateChoiceState(
+        dbNow: ChatDb,
+        sendModel: String,
+        msgId: Long,
+        raw: String?,
+        state: String,
+        chosen: String
+    ) {
+        val next = choiceStateJson(raw, state, chosen) ?: return
+        if (appModel.value == sendModel) {
+            msgs = msgs.map { if (it.id == msgId) it.copy(choice = next) else it }
+        }
+        scope.launch(Dispatchers.IO) { dbNow.setChoice(msgId, next) }
+    }
+
     // 起一个发送任务：成功就把回复插进来，失败就挂在那条用户消息上，气泡旁边出感叹号
-    fun startSend(dbNow: ChatDb, sendModel: String, userMsg: Msg) {
+    fun startSend(
+        dbNow: ChatDb,
+        sendModel: String,
+        userMsg: Msg,
+        onStarted: (() -> Unit)? = null
+    ) {
         val t = userMsg.text
         val imgs = parseImages(userMsg.imageUrl)
         val qImgs = parseImages(userMsg.quoteImgs)
@@ -2715,6 +2814,7 @@ fun App() {
                 }
                 var jobId = netRetry { apiChatStart(url, device, token, t, b64s, sendModel, sendProvider, quoteImgs = qB64s, quoteVideo = qVid) }
                 setJobId(jobId)
+                onStarted?.invoke()
                 var resubmit = 0
                 var waitMs = 1000L
                 while (true) {
@@ -3003,6 +3103,56 @@ fun App() {
                                         .coerceIn(0, (full.size - 1).coerceAtLeast(0))
                                     viewer = full
                                 }
+                            },
+                            onChoose = { optionText ->
+                                val raw = m.choice
+                                val co = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+                                val cid = co?.optLong("id", 0L) ?: 0L
+                                val isLlm = co?.optBoolean("llm", false) ?: false
+                                val st = co?.optString("state", "pending") ?: "pending"
+                                if (raw != null && cid > 0 && st == "pending") {
+                                    val dbNow = db
+                                    val sendModel = model
+                                    if (isLlm) {
+                                        val userMsg = dbNow.insert("user", optionText)
+                                        val wasBottom = atBottom
+                                        msgs = msgs + userMsg
+                                        if (!wasBottom) unreadCount += 1
+                                        bottomTick++
+                                        startSend(dbNow, sendModel, userMsg) {
+                                            updateChoiceState(dbNow, sendModel, m.id, raw, "answered", optionText)
+                                        }
+                                    } else {
+                                        scope.launch {
+                                            val ok = try {
+                                                apiAnswer(url, device, token, cid, optionText)
+                                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                Toast.makeText(
+                                                    ctx,
+                                                    "发送失败：" + (e.message ?: e.javaClass.simpleName),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                                return@launch
+                                            }
+                                            if (ok) {
+                                                val userMsg = withContext(Dispatchers.IO) {
+                                                    dbNow.insert("user", optionText)
+                                                }
+                                                updateChoiceState(dbNow, sendModel, m.id, raw, "answered", optionText)
+                                                if (appModel.value == sendModel) {
+                                                    val wasBottom = atBottom
+                                                    msgs = msgs + userMsg
+                                                    if (!wasBottom) unreadCount += 1
+                                                    bottomTick++
+                                                }
+                                            } else {
+                                                updateChoiceState(dbNow, sendModel, m.id, raw, "expired", "")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         )
                     }
@@ -3130,6 +3280,58 @@ fun App() {
         fun submitMsg(rawInput: String, localImgs: List<String>, clearInput: Boolean) {
             val raw = rawInput.trim()
             if (raw.isEmpty() && localImgs.isEmpty()) return
+            if (raw.isNotEmpty() && !raw.startsWith("/") && localImgs.isEmpty() && quote == null) {
+                val pendingAns = msgs.asSequence().mapNotNull { bm ->
+                    if (bm.role != "bot") return@mapNotNull null
+                    val c = bm.choice
+                    if (c.isNullOrBlank()) return@mapNotNull null
+                    val o = runCatching { JSONObject(c) }.getOrNull() ?: return@mapNotNull null
+                    if (o.optBoolean("llm", false)) return@mapNotNull null
+                    if (o.optString("state", "pending") != "pending") return@mapNotNull null
+                    val cid = o.optLong("id", 0L)
+                    if (cid <= 0) return@mapNotNull null
+                    bm to cid
+                }.minByOrNull { it.second }
+                if (pendingAns != null) {
+                    val (targetMsg, cid) = pendingAns
+                    if (clearInput) {
+                        input = ""
+                        setDraft(ctx, model, "")
+                        pendingImgs.clear()
+                    }
+                    val dbNow = db
+                    val sendModel = model
+                    val targetChoice = targetMsg.choice
+                    scope.launch {
+                        val ok = try {
+                            apiAnswer(url, device, token, cid, raw)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Toast.makeText(
+                                ctx,
+                                "发送失败：" + (e.message ?: e.javaClass.simpleName),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@launch
+                        }
+                        if (ok) {
+                            val userMsg = withContext(Dispatchers.IO) { dbNow.insert("user", raw) }
+                            updateChoiceState(dbNow, sendModel, targetMsg.id, targetChoice, "answered", raw)
+                            if (appModel.value == sendModel) {
+                                val wasBottom = atBottom
+                                msgs = msgs + userMsg
+                                if (!wasBottom) unreadCount += 1
+                                bottomTick++
+                            }
+                        } else {
+                            updateChoiceState(dbNow, sendModel, targetMsg.id, targetChoice, "expired", "")
+                            Toast.makeText(ctx, "选择已超时", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return
+                }
+            }
             val t = if (raw.isNotEmpty()) quote?.let { q ->
                 val quoted = q.trim().split("\n").joinToString("\n") { "> $it" }
                 "$quoted\n\n$raw"
@@ -3935,7 +4137,8 @@ fun Bubble(
     onRetry: () -> Unit = {},
     onToggleStar: () -> Unit,
     onQuote: () -> Unit,
-    onOpenImage: (List<String>, Int) -> Unit = { _, _ -> }
+    onOpenImage: (List<String>, Int) -> Unit = { _, _ -> },
+    onChoose: (String) -> Unit = {}
 ) {
     var optionsOpen by remember(m.id) { mutableStateOf(false) }
     var pendingSelect by remember(m.id) { mutableStateOf(false) }
@@ -4080,6 +4283,85 @@ fun Bubble(
                     SelectableText(m.text, textColor, fontSize) { selecting = false }
                 } else {
                     MdText(m.text, textColor, fontSize)
+                }
+            }
+            if (!isUser && !m.choice.isNullOrBlank()) {
+                val choiceObj = remember(m.choice) {
+                    runCatching { JSONObject(m.choice!!) }.getOrNull()
+                }
+                if (choiceObj != null) {
+                    val optArr = choiceObj.optJSONArray("options")
+                    val opts: List<String> = if (optArr == null) emptyList() else (0 until optArr.length())
+                        .map { optArr.optString(it, "") }
+                        .filter { it.isNotEmpty() }
+                    val cId = choiceObj.optLong("id", 0L)
+                    val cState = choiceObj.optString("state", "pending")
+                    val chosen = choiceObj.optString("chosen", "")
+                    val pendingChoice = cState == "pending"
+                    Column(
+                        Modifier.fillMaxWidth().padding(top = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (cId > 0) {
+                            Text(
+                                fmtClock(cId),
+                                color = FaintText,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp
+                            )
+                        }
+                        opts.forEach { opt ->
+                            val isChosen = cState == "answered" && chosen == opt
+                            val btnShape = RoundedCornerShape(9.dp)
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(btnShape)
+                                    .background(if (isChosen) Accent.copy(alpha = 0.18f) else Color.Transparent)
+                                    .border(
+                                        1.dp,
+                                        if (isChosen) Accent
+                                        else if (pendingChoice) Accent.copy(alpha = 0.55f)
+                                        else FaintText.copy(alpha = 0.45f),
+                                        btnShape
+                                    )
+                                    .then(
+                                        if (pendingChoice) Modifier.clickable { onChoose(opt) }
+                                        else Modifier
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    opt,
+                                    color = if (isChosen) TextColor
+                                    else if (pendingChoice) Accent
+                                    else FaintText,
+                                    fontSize = (fontSize - 2f).sp,
+                                    lineHeight = ((fontSize - 2f) * 1.3f).sp,
+                                    fontFamily = LocalChatFont.current,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isChosen) {
+                                    Text(
+                                        "✓",
+                                        color = Accent,
+                                        fontSize = (fontSize - 1f).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(start = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (cState == "expired") {
+                            Text(
+                                "选择已超时",
+                                color = FaintText,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            )
+                        }
+                    }
                 }
             }
             val au = m.audioUrl
@@ -6540,6 +6822,18 @@ fun SettingsPanel(
             }
         }
     }
+}
+
+private fun fmtClock(ts: Long): String =
+    if (ts <= 0) "" else java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        .format(java.util.Date(ts))
+
+private fun choiceStateJson(raw: String?, state: String, chosen: String): String? {
+    if (raw.isNullOrBlank()) return null
+    val o = runCatching { JSONObject(raw) }.getOrNull() ?: return raw
+    o.put("state", state)
+    o.put("chosen", chosen)
+    return o.toString()
 }
 
 private fun fmtFullTime(ts: Long): String =

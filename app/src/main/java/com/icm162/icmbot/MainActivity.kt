@@ -3332,6 +3332,19 @@ fun App() {
                     return
                 }
             }
+            val pendingLlmAns = if (raw.isNotEmpty() && !raw.startsWith("/") && localImgs.isEmpty() && quote == null) {
+                msgs.asSequence().mapNotNull { bm ->
+                    if (bm.role != "bot") return@mapNotNull null
+                    val c = bm.choice
+                    if (c.isNullOrBlank()) return@mapNotNull null
+                    val o = runCatching { JSONObject(c) }.getOrNull() ?: return@mapNotNull null
+                    if (!o.optBoolean("llm", false)) return@mapNotNull null
+                    if (o.optString("state", "pending") != "pending") return@mapNotNull null
+                    val cid = o.optLong("id", 0L)
+                    if (cid <= 0) return@mapNotNull null
+                    bm to cid
+                }.minByOrNull { it.second }
+            } else null
             val t = if (raw.isNotEmpty()) quote?.let { q ->
                 val quoted = q.trim().split("\n").joinToString("\n") { "> $it" }
                 "$quoted\n\n$raw"
@@ -3365,6 +3378,9 @@ fun App() {
             if (!wasBottom) unreadCount += 1
             bottomTick++
             startSend(dbNow, sendModel, userMsg)
+            pendingLlmAns?.let { (targetMsg, _) ->
+                updateChoiceState(dbNow, sendModel, targetMsg.id, targetMsg.choice, "answered", raw)
+            }
         }
         Column(Modifier.fillMaxWidth().background(BarColor)) {
             if (pendingImgs.isNotEmpty()) {
@@ -4297,6 +4313,7 @@ fun Bubble(
                     val cId = choiceObj.optLong("id", 0L)
                     val cState = choiceObj.optString("state", "pending")
                     val chosen = choiceObj.optString("chosen", "")
+                    val isLlmChoice = choiceObj.optBoolean("llm", false)
                     val pendingChoice = cState == "pending"
                     Column(
                         Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -4352,6 +4369,14 @@ fun Bubble(
                                     )
                                 }
                             }
+                        }
+                        if (cState == "answered" && isLlmChoice && chosen.isNotEmpty() && chosen !in opts) {
+                            Text(
+                                "已回复：$chosen",
+                                color = FaintText,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            )
                         }
                         if (cState == "expired") {
                             Text(

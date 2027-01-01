@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -523,7 +524,9 @@ val MODELS = listOf(
 private const val DEF_MODEL = "deepseek"
 private val appModel = mutableStateOf(DEF_MODEL)
 // 系统分享面板送进来的图片，已同步复制成本地路径，等 App() 消费进输入框
-private val sharedPendingImgs = mutableStateListOf<String>()
+private val sharedPendingImgs = mutableListOf<String>()
+// sharedPendingImgs 是普通列表，每次 add 后 +1，驱动 App() 里的 LaunchedEffect 重新取
+private val shareTick = mutableStateOf(0)
 
 private fun modelLabel(id: String): String =
     MODELS.firstOrNull { it.first == id }?.second ?: id
@@ -1330,7 +1333,8 @@ private fun savePicked(ctx: Context, uri: Uri): String? {
         f.outputStream().use { out -> inp.copyTo(out) }
     } ?: return null
     "file://" + f.absolutePath
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        Log.e("icmbot-share", "savePicked failed for $uri", e)
         null
     }
 }
@@ -2220,28 +2224,57 @@ class MainActivity : ComponentActivity() {
 
     // 分享进来的 Uri 读权限随 Intent 走，必须在这里同步复制成本地文件，不能拖到异步之后
     private fun handleSharedImages(raw: Intent?) {
-        val intent = raw ?: return
-        val action = intent.action ?: return
-        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
-        val uris = mutableListOf<Uri>()
-        if (action == Intent.ACTION_SEND) {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
-        }
-        if (uris.isEmpty()) {
+        try {
+            val intent = raw ?: return
+            val action = intent.action ?: return
+            if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+            val uris = mutableListOf<Uri>()
+            if (action == Intent.ACTION_SEND) {
+                @Suppress("DEPRECATION")
+                runCatching { intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) }.getOrNull()?.let { uris.add(it) }
+            }
+            // 有些分享方把 Uri 当字符串塞进 EXTRA_STREAM
+            intent.getStringExtra(Intent.EXTRA_STREAM)?.takeIf { it.isNotBlank() }?.let {
+                try {
+                    uris.add(Uri.parse(it))
+                } catch (e: Exception) {
+                    Log.e("icmbot-share", "坏掉的 Uri 字符串: $it", e)
+                }
+            }
+            if (action == Intent.ACTION_SEND_MULTIPLE) {
+                @Suppress("DEPRECATION")
+                val list = runCatching { intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) }.getOrNull()
+                if (list != null) {
+                    uris.addAll(list)
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching { intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) }.getOrNull()?.let { uris.add(it) }
+                }
+            }
             intent.clipData?.let { cd ->
                 for (i in 0 until cd.itemCount) cd.getItemAt(i).uri?.let { uris.add(it) }
             }
+            val uniqueUris = uris.distinct()
+            Log.d("icmbot-share", "action=$action uris=${uniqueUris.size}")
+            // 消费掉，避免 Activity 重建时把同一张图再导入一遍
+            intent.clipData = null
+            intent.removeExtra(Intent.EXTRA_STREAM)
+            if (uniqueUris.isEmpty()) {
+                Toast.makeText(applicationContext, "分享里没有图片", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val paths = uniqueUris.take(9).mapNotNull { savePicked(applicationContext, it) }
+            if (paths.isEmpty()) {
+                Toast.makeText(applicationContext, "分享的图片读取失败", Toast.LENGTH_SHORT).show()
+                return
+            }
+            sharedPendingImgs.addAll(paths)
+            shareTick.value = shareTick.value + 1
+            Toast.makeText(applicationContext, "已接收 ${paths.size} 张分享图片", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.e("icmbot-share", "handleSharedImages failed", e)
+            Toast.makeText(applicationContext, "分享的图片读取失败", Toast.LENGTH_SHORT).show()
         }
-        // 消费掉，避免 Activity 重建时把同一张图再导入一遍
-        intent.clipData = null
-        intent.removeExtra(Intent.EXTRA_STREAM)
-        if (uris.isEmpty()) return
-        val paths = uris.take(9).mapNotNull { savePicked(applicationContext, it) }
-        if (paths.isNotEmpty()) sharedPendingImgs.addAll(paths)
     }
 }
 
@@ -2311,12 +2344,11 @@ fun App() {
     var fontSize by remember { mutableStateOf(getFontSize(ctx)) }
     val pendingImgs = remember { mutableStateListOf<String>() }
     // 系统分享进来的图片消费进输入框，最多 9 张，不自动发送
-    LaunchedEffect(Unit) {
-        snapshotFlow { sharedPendingImgs.toList() }.collect { imgs ->
-            if (imgs.isNotEmpty()) {
-                pendingImgs.addAll(imgs.take((9 - pendingImgs.size).coerceAtLeast(0)))
-                sharedPendingImgs.clear()
-            }
+    val shareTickNow = shareTick.value
+    LaunchedEffect(shareTickNow) {
+        if (sharedPendingImgs.isNotEmpty()) {
+            pendingImgs.addAll(sharedPendingImgs.take((9 - pendingImgs.size).coerceAtLeast(0)))
+            sharedPendingImgs.clear()
         }
     }
     // 圈＋菜单：只在本地没缓存时补一份兜底的，之后要更新得手动点刷新

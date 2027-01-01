@@ -1499,14 +1499,24 @@ private suspend fun apiChatStart(
     }
 }
 
+private data class AnswerRes(
+    val ok: Boolean,
+    val expired: Boolean,
+    val error: String = ""
+)
+
 private suspend fun apiAnswer(
     base: String,
     device: String,
     token: String,
     choiceId: Long,
-    text: String
-): Boolean = withContext(Dispatchers.IO) {
-    val jb = JSONObject().put("choice_id", choiceId).put("text", text)
+    text: String,
+    source: String
+): AnswerRes = withContext(Dispatchers.IO) {
+    val jb = JSONObject()
+        .put("choice_id", choiceId)
+        .put("text", text)
+        .put("source", source)
     val body = jb.toString().toRequestBody("application/json".toMediaType())
     val req = Request.Builder()
         .url(base.trimEnd('/') + "/api/answer")
@@ -1517,7 +1527,13 @@ private suspend fun apiAnswer(
     HTTP.newCall(req).execute().use { resp ->
         val s = resp.body?.string() ?: ""
         if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} $s")
-        JSONObject(s).optBoolean("ok", false)
+        val j = JSONObject(s)
+        val err = j.optString("error", "")
+        AnswerRes(
+            ok = j.optBoolean("ok", false),
+            expired = j.optBoolean("expired", false) || err == "expired",
+            error = err
+        )
     }
 }
 
@@ -3170,8 +3186,8 @@ fun App() {
                                         }
                                     } else {
                                         scope.launch {
-                                            val ok = try {
-                                                apiAnswer(url, device, token, cid, optionText)
+                                            val res = try {
+                                                apiAnswer(url, device, token, cid, optionText, "option")
                                             } catch (e: kotlinx.coroutines.CancellationException) {
                                                 throw e
                                             } catch (e: Exception) {
@@ -3182,7 +3198,7 @@ fun App() {
                                                 ).show()
                                                 return@launch
                                             }
-                                            if (ok) {
+                                            if (res.ok) {
                                                 val userMsg = withContext(Dispatchers.IO) {
                                                     dbNow.insert("user", optionText)
                                                 }
@@ -3193,8 +3209,15 @@ fun App() {
                                                     if (!wasBottom) unreadCount += 1
                                                     bottomTick++
                                                 }
-                                            } else {
+                                            } else if (res.expired) {
                                                 updateChoiceState(dbNow, sendModel, m.id, raw, "expired", "")
+                                                Toast.makeText(ctx, "选择已超时", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                Toast.makeText(
+                                                    ctx,
+                                                    "发送失败：" + res.error.ifBlank { "未知错误" },
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                             }
                                         }
                                     }
@@ -3349,11 +3372,15 @@ fun App() {
                     val sendModel = model
                     val targetChoice = targetMsg.choice
                     scope.launch {
-                        val ok = try {
-                            apiAnswer(url, device, token, cid, raw)
+                        val res = try {
+                            apiAnswer(url, device, token, cid, raw, "text")
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            if (clearInput) {
+                                input = raw
+                                setDraft(ctx, sendModel, raw)
+                            }
                             Toast.makeText(
                                 ctx,
                                 "发送失败：" + (e.message ?: e.javaClass.simpleName),
@@ -3361,7 +3388,7 @@ fun App() {
                             ).show()
                             return@launch
                         }
-                        if (ok) {
+                        if (res.ok) {
                             val userMsg = withContext(Dispatchers.IO) { dbNow.insert("user", raw) }
                             updateChoiceState(dbNow, sendModel, targetMsg.id, targetChoice, "answered", raw)
                             if (appModel.value == sendModel) {
@@ -3370,9 +3397,20 @@ fun App() {
                                 if (!wasBottom) unreadCount += 1
                                 bottomTick++
                             }
-                        } else {
+                        } else if (res.expired) {
                             updateChoiceState(dbNow, sendModel, targetMsg.id, targetChoice, "expired", "")
                             Toast.makeText(ctx, "选择已超时", Toast.LENGTH_SHORT).show()
+                            submitMsg(raw, localImgs, false)
+                        } else {
+                            if (clearInput) {
+                                input = raw
+                                setDraft(ctx, sendModel, raw)
+                            }
+                            Toast.makeText(
+                                ctx,
+                                "发送失败：" + res.error.ifBlank { "未知错误" },
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     }
                     return

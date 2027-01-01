@@ -599,7 +599,7 @@ private fun loadProfileForModel(ctx: Context, model: String) {
 // 只保存主题色，图标色/气泡/思考框都由主题色按固定公式派生
 private fun applyThemeColor(theme: Int) {
     appTheme.value = Color(theme)
-    appAccent.value = Color(deriveIconColor(theme))
+    appAccent.value = Color(deriveAccentColor(theme))
     appUserBubble.value = Color(deriveUserBubble(theme))
     appBotBubble.value = Color(deriveBotBubble(theme))
     appThinkBg.value = Color(deriveThinkBg(theme))
@@ -666,6 +666,22 @@ private fun deriveIconColor(theme: Int): Int {
     return 0xFFFFFFFF.toInt()
 }
 
+// 强调色：色相/饱和度不动，明度从 0.30 往上找第一个与顶栏对比度够的，取满足对比度的最深值，再不够就给纯白
+private fun deriveAccentColor(theme: Int): Int {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(theme or 0xFF000000.toInt(), hsv)
+    val bar = mixColorInt(0xFF141A21.toInt(), theme or 0xFF000000.toInt(), 0.42f)
+    var i = 0
+    while (true) {
+        val v = 0.30f + 0.02f * i
+        if (v > 1.0f + 1e-4f) break
+        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], hsv[1], v)) or 0xFF000000.toInt()
+        if (contrast(c, bar) >= 4.5) return c
+        i++
+    }
+    return 0xFFFFFFFF.toInt()
+}
+
 // 气泡/思考框：按比例压低饱和度，再从起始明度往下找对比度够的
 private fun deriveDarkColor(theme: Int, satScale: Float, startV: Float, minV: Float, textOf: (Int) -> Int): Int {
     val hsv = FloatArray(3)
@@ -683,7 +699,7 @@ private fun deriveUserBubble(theme: Int): Int =
     deriveDarkColor(theme, 0.8f, 0.35f, 0.08f) { 0xFFE3EAF2.toInt() }
 
 private fun deriveBotBubble(theme: Int): Int =
-    deriveDarkColor(theme, 0.25f, 0.18f, 0.08f) { 0xFFE3EAF2.toInt() }
+    deriveDarkColor(theme, 0.6f, 0.26f, 0.12f) { 0xFFE3EAF2.toInt() }
 
 private fun deriveThinkBg(theme: Int): Int =
     deriveDarkColor(theme, 0.4f, 0.15f, 0.08f) { bg -> mixColorInt(bg, 0xFFFFFFFF.toInt(), 0.72f) }

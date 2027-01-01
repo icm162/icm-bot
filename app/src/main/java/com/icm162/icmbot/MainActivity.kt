@@ -8584,7 +8584,7 @@ private suspend fun runCheckOne(
         val ok = j.optBoolean("success", false)
         val err = j.optString("error")
         val out = j.optString("output")
-        if (ok) StatusRow(r.id, r.title, r.kind, "ok")
+        if (ok) StatusRow(r.id, r.title, r.kind, "ok", truncCheckDetail(out))
         else StatusRow(
             r.id, r.title, r.kind, "fail",
             truncCheckDetail(err.ifBlank { out }).ifEmpty { "失败" }
@@ -8649,19 +8649,25 @@ private fun StatusRowView(
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(r.title, color = TextColor, fontSize = 14.sp, lineHeight = 18.sp)
+            val okDetail = r.state == "ok" && r.detail.isNotEmpty()
             val statusText = when (r.state) {
-                "ok" -> "成功"
+                "ok" -> if (okDetail) r.detail else "成功"
                 "fail" -> "失败"
                 "running" -> "检查中…"
                 else -> "等待检查"
             }
             val statusColor = when (r.state) {
-                "ok" -> okColor
+                "ok" -> if (okDetail) Accent else okColor
                 "fail" -> failColor
                 else -> FaintText
             }
-            Text(statusText, color = statusColor, fontSize = 11.sp, lineHeight = 14.sp)
-            if (r.detail.isNotEmpty()) {
+            Text(
+                statusText,
+                color = statusColor,
+                fontSize = if (okDetail) 13.sp else 11.sp,
+                lineHeight = if (okDetail) 17.sp else 14.sp
+            )
+            if (r.detail.isNotEmpty() && r.state != "ok") {
                 Spacer(Modifier.height(2.dp))
                 Text(r.detail, color = FaintText, fontSize = 11.sp, lineHeight = 14.sp)
             }

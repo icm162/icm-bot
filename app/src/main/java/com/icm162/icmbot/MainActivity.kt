@@ -2923,8 +2923,8 @@ fun App() {
                             thinkLeft = null
                             t
                         }
-                        if (texts.isNotEmpty() || (rImgs.isEmpty() && audios.isEmpty() && videos.isEmpty())) {
-                            pushMsg(dbNow.insert("bot", texts.ifEmpty { "（空白）" }, thinking = takeThink()))
+                        if (texts.isNotEmpty()) {
+                            pushMsg(dbNow.insert("bot", texts, thinking = takeThink()))
                         }
                         if (rImgs.isNotEmpty()) {
                             pushMsg(dbNow.insert("bot", "", encodeImages(rImgs), thinking = takeThink()))

@@ -626,6 +626,13 @@ private fun darkenTheme(c: Int): Int {
     return android.graphics.Color.HSVToColor(hsv)
 }
 
+private fun hsvColor(h: Float, s: Float, v: Float): Int {
+    val hh = ((h % 360f) + 360f) % 360f
+    return android.graphics.Color.HSVToColor(
+        floatArrayOf(hh, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f))
+    ) or 0xFF000000.toInt()
+}
+
 // WCAG 相对亮度 / 对比度
 private fun relativeLuminance(c: Int): Double {
     fun lin(v: Int): Double {
@@ -646,41 +653,45 @@ private fun contrast(a: Int, b: Int): Double {
 private fun mixColorInt(a: Int, b: Int, t: Float): Int {
     val m = mixColor(Color(a), Color(b), t)
     return android.graphics.Color.argb(
-        (m.alpha * 255f).roundToInt(),
-        (m.red * 255f).roundToInt(),
-        (m.green * 255f).roundToInt(),
-        (m.blue * 255f).roundToInt()
+        (m.alpha * 255f).roundToInt().coerceIn(0, 255),
+        (m.red * 255f).roundToInt().coerceIn(0, 255),
+        (m.green * 255f).roundToInt().coerceIn(0, 255),
+        (m.blue * 255f).roundToInt().coerceIn(0, 255)
     )
 }
 
-// 图标色：色相/饱和度不动，明度从 0.45 往上找第一个与顶栏对比度够的，再不够就给纯白
+// 图标色：色相/饱和度不动，明度从 0.45 往上找第一个与顶栏对比度够的；明度到 1 仍不够就逐步降饱和度
 private fun deriveIconColor(theme: Int): Int {
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(theme or 0xFF000000.toInt(), hsv)
     val bar = mixColorInt(0xFF141A21.toInt(), theme or 0xFF000000.toInt(), 0.42f)
-    var i = 0
-    while (true) {
-        val v = 0.45f + 0.02f * i
-        if (v > 1.0f + 1e-4f) break
-        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], hsv[1], v)) or 0xFF000000.toInt()
+    for (i in 0..27) {
+        val v = (0.45f + 0.02f * i).coerceIn(0f, 1f)
+        val c = hsvColor(hsv[0], hsv[1], v)
         if (contrast(c, bar) >= 4.5) return c
-        i++
+    }
+    for (j in 1..20) {
+        val s = (hsv[1] * (1f - 0.05f * j)).coerceIn(0f, 1f)
+        val c = hsvColor(hsv[0], s, 1f)
+        if (contrast(c, bar) >= 4.5) return c
     }
     return 0xFFFFFFFF.toInt()
 }
 
-// 强调色：色相/饱和度不动，明度从 0.30 往上找第一个与顶栏对比度够的，取满足对比度的最深值，再不够就给纯白
+// 强调色：色相/饱和度不动，明度从 0.30 往上找第一个与顶栏对比度够的，取满足对比度的最深值；明度到 1 仍不够就逐步降饱和度
 private fun deriveAccentColor(theme: Int): Int {
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(theme or 0xFF000000.toInt(), hsv)
     val bar = mixColorInt(0xFF141A21.toInt(), theme or 0xFF000000.toInt(), 0.42f)
-    var i = 0
-    while (true) {
-        val v = 0.30f + 0.02f * i
-        if (v > 1.0f + 1e-4f) break
-        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], hsv[1], v)) or 0xFF000000.toInt()
+    for (i in 0..35) {
+        val v = (0.30f + 0.02f * i).coerceIn(0f, 1f)
+        val c = hsvColor(hsv[0], hsv[1], v)
         if (contrast(c, bar) >= 4.5) return c
-        i++
+    }
+    for (j in 1..20) {
+        val s = (hsv[1] * (1f - 0.05f * j)).coerceIn(0f, 1f)
+        val c = hsvColor(hsv[0], s, 1f)
+        if (contrast(c, bar) >= 4.5) return c
     }
     return 0xFFFFFFFF.toInt()
 }
@@ -692,7 +703,7 @@ private fun deriveDarkColor(theme: Int, satScale: Float, startV: Float, minV: Fl
     val s = hsv[1] * satScale
     var v = startV
     while (true) {
-        val c = android.graphics.Color.HSVToColor(floatArrayOf(hsv[0], s, v)) or 0xFF000000.toInt()
+        val c = hsvColor(hsv[0], s, v)
         if (contrast(textOf(c), c) >= 4.5 || v <= minV) return c
         v = (v - 0.02f).coerceAtLeast(minV)
     }

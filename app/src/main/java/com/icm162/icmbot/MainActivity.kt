@@ -522,6 +522,8 @@ val MODELS = listOf(
 )
 private const val DEF_MODEL = "deepseek"
 private val appModel = mutableStateOf(DEF_MODEL)
+// 系统分享面板送进来的图片，已同步复制成本地路径，等 App() 消费进输入框
+private val sharedPendingImgs = mutableStateListOf<String>()
 
 private fun modelLabel(id: String): String =
     MODELS.firstOrNull { it.first == id }?.second ?: id
@@ -2109,6 +2111,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         APP_CTX = applicationContext
+        handleSharedImages(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -2130,6 +2133,38 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSharedImages(intent)
+    }
+
+    // 分享进来的 Uri 读权限随 Intent 走，必须在这里同步复制成本地文件，不能拖到异步之后
+    private fun handleSharedImages(raw: Intent?) {
+        val intent = raw ?: return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        val uris = mutableListOf<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
+        }
+        if (uris.isEmpty()) {
+            intent.clipData?.let { cd ->
+                for (i in 0 until cd.itemCount) cd.getItemAt(i).uri?.let { uris.add(it) }
+            }
+        }
+        // 消费掉，避免 Activity 重建时把同一张图再导入一遍
+        intent.clipData = null
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        if (uris.isEmpty()) return
+        val paths = uris.take(9).mapNotNull { savePicked(applicationContext, it) }
+        if (paths.isNotEmpty()) sharedPendingImgs.addAll(paths)
     }
 }
 
@@ -2198,6 +2233,15 @@ fun App() {
     var thinkRev by remember { mutableStateOf(0) }
     var fontSize by remember { mutableStateOf(getFontSize(ctx)) }
     val pendingImgs = remember { mutableStateListOf<String>() }
+    // 系统分享进来的图片消费进输入框，最多 9 张，不自动发送
+    LaunchedEffect(Unit) {
+        snapshotFlow { sharedPendingImgs.toList() }.collect { imgs ->
+            if (imgs.isNotEmpty()) {
+                pendingImgs.addAll(imgs.take((9 - pendingImgs.size).coerceAtLeast(0)))
+                sharedPendingImgs.clear()
+            }
+        }
+    }
     // 圈＋菜单：只在本地没缓存时补一份兜底的，之后要更新得手动点刷新
     val menuList = remember { mutableStateListOf<MenuItem>() }
     LaunchedEffect(Unit) {

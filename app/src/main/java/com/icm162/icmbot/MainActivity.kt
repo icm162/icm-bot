@@ -5035,7 +5035,6 @@ private fun ZoomableBox(
     aspect: Float? = null,
     resetKey: Any? = null,
     onTapWhenIdle: (() -> Unit)? = null,
-    onDebug: ((scale: Float, tx: Float, ty: Float) -> Unit)? = null,
     canvasTransform: Boolean = false,
     content: @Composable (Modifier) -> Unit
 ) {
@@ -5098,15 +5097,6 @@ private fun ZoomableBox(
             tx = if (tx.isFinite()) tx.coerceIn(-mx, mx) else 0f
             ty = if (ty.isFinite()) ty.coerceIn(-my, my) else 0f
         }
-    }
-
-    // TODO 临时诊断，修好后删
-    val dbgS = scale
-    val dbgX = tx
-    val dbgY = ty
-    val onDebugNow = rememberUpdatedState(onDebug)
-    SideEffect {
-        onDebugNow.value?.invoke(dbgS, dbgX, dbgY)
     }
 
     LaunchedEffect(resetKey) {
@@ -5366,22 +5356,12 @@ fun ImageViewer(
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) { page ->
                 var imgAspect by remember(page) { mutableStateOf<Float?>(null) }
-                // TODO 临时诊断，修好后删
-                var dbgScale by remember(page) { mutableFloatStateOf(1f) }
-                var dbgTx by remember(page) { mutableFloatStateOf(0f) }
-                var dbgTy by remember(page) { mutableFloatStateOf(0f) }
-                var coilState by remember(page) { mutableStateOf("loading") }
                 Box(Modifier.fillMaxSize()) {
                     ZoomableBox(
                         modifier = Modifier.fillMaxSize(),
                         aspect = imgAspect,
                         resetKey = cur,
                         onTapWhenIdle = onClose,
-                        onDebug = { s, x, y ->
-                            dbgScale = s
-                            dbgTx = x
-                            dbgTy = y
-                        },
                         canvasTransform = true
                     ) { layerMod ->
                         val u = images.getOrNull(page)
@@ -5398,9 +5378,7 @@ fun ImageViewer(
                                 imageLoader = imageLoader,
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
-                                onLoading = { coilState = "loading" },
                                 onSuccess = { st ->
-                                    coilState = "ok"
                                     val sz = st.painter.intrinsicSize
                                     val iw = sz.width
                                     val ih = sz.height
@@ -5408,25 +5386,10 @@ fun ImageViewer(
                                         imgAspect = iw / ih
                                     }
                                 },
-                                onError = { e ->
-                                    val msg = e.result.throwable.message ?: ""
-                                    coilState = "err:" + msg.take(40)
-                                    showTip("图片加载失败：" + msg)
-                                },
                                 modifier = layerMod
                             )
                         }
                     }
-                    // TODO 临时诊断，修好后删
-                    Text(
-                        String.format(
-                            java.util.Locale.US, "s=%.3f t=%.1f,%.1f coil=%s",
-                            dbgScale, dbgTx, dbgTy, coilState
-                        ),
-                        color = Color.Gray,
-                        fontSize = 10.sp,
-                        modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
-                    )
                 }
             }
             Column(

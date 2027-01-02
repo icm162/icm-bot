@@ -171,7 +171,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -5016,13 +5018,16 @@ fun FloppyIcon(color: Color, modifier: Modifier = Modifier) {
 }
 
 private fun fitZoomBase(boxW: Float, boxH: Float, aspect: Float?): Pair<Float, Float> {
-    if (boxW <= 0f || boxH <= 0f) return 0f to 0f
+    if (!boxW.isFinite() || !boxH.isFinite() || boxW <= 0f || boxH <= 0f) return 0f to 0f
     if (aspect == null || !aspect.isFinite() || aspect <= 0f) return boxW to boxH
-    return if (boxW / boxH > aspect) (boxH * aspect) to boxH else boxW to (boxW / aspect)
+    val r = if (boxW / boxH > aspect) (boxH * aspect) to boxH else boxW to (boxW / aspect)
+    return if (r.first.isFinite() && r.second.isFinite()) r else 0f to 0f
 }
 
-private fun zoomPanLimit(base: Float, box: Float, scale: Float): Float =
-    ((base * scale - box) / 2f).coerceAtLeast(0f)
+private fun zoomPanLimit(base: Float, box: Float, scale: Float): Float {
+    val v = (base * scale - box) / 2f
+    return if (v.isFinite()) v.coerceAtLeast(0f) else 0f
+}
 
 @Composable
 private fun ZoomableBox(
@@ -5030,6 +5035,7 @@ private fun ZoomableBox(
     aspect: Float? = null,
     resetKey: Any? = null,
     onTapWhenIdle: (() -> Unit)? = null,
+    onDebug: ((scale: Float, tx: Float, ty: Float) -> Unit)? = null,
     content: @Composable (Modifier) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -5045,6 +5051,8 @@ private fun ZoomableBox(
     var tapJob by remember { mutableStateOf<Job?>(null) }
 
     fun updateZoom(zoomChange: Float, panChange: Offset, centroid: Offset?) {
+        if (!zoomChange.isFinite() || !panChange.x.isFinite() || !panChange.y.isFinite()) return
+        val cen = if (centroid != null && centroid.isSpecified) centroid else null
         val s0 = scale
         val raw = (s0 * zoomChange).coerceIn(1f, 5f)
         val s1 = if (raw <= 1.001f) 1f else raw
@@ -5054,38 +5062,50 @@ private fun ZoomableBox(
         val my = zoomPanLimit(base.second, boxH, s1)
         val nx: Float
         val ny: Float
-        if (centroid != null && boxW > 0f && boxH > 0f) {
-            val cx = centroid.x - boxW / 2f
-            val cy = centroid.y - boxH / 2f
+        if (cen != null && boxW > 0f && boxH > 0f) {
+            val cx = cen.x - boxW / 2f
+            val cy = cen.y - boxH / 2f
             nx = cx - applied * (cx - tx) + panChange.x
             ny = cy - applied * (cy - ty) + panChange.y
         } else {
             nx = tx * applied + panChange.x
             ny = ty * applied + panChange.y
         }
+        if (!s1.isFinite() || !nx.isFinite() || !ny.isFinite()) return
         scale = s1
         tx = nx.coerceIn(-mx, mx)
         ty = ny.coerceIn(-my, my)
     }
 
     fun animateToScale(target: Float) {
+        if (!target.isFinite()) return
         animJob?.cancel()
         animJob = scope.launch {
             Animatable(scale).animateTo(target, tween(200)) {
+                if (!value.isFinite()) return@animateTo
                 scale = value
                 val base = fitZoomBase(boxW, boxH, aspectNow.value)
                 val mx = zoomPanLimit(base.first, boxW, value)
                 val my = zoomPanLimit(base.second, boxH, value)
-                tx = tx.coerceIn(-mx, mx)
-                ty = ty.coerceIn(-my, my)
+                tx = if (tx.isFinite()) tx.coerceIn(-mx, mx) else 0f
+                ty = if (ty.isFinite()) ty.coerceIn(-my, my) else 0f
             }
             scale = target
             val base = fitZoomBase(boxW, boxH, aspectNow.value)
             val mx = zoomPanLimit(base.first, boxW, target)
             val my = zoomPanLimit(base.second, boxH, target)
-            tx = tx.coerceIn(-mx, mx)
-            ty = ty.coerceIn(-my, my)
+            tx = if (tx.isFinite()) tx.coerceIn(-mx, mx) else 0f
+            ty = if (ty.isFinite()) ty.coerceIn(-my, my) else 0f
         }
+    }
+
+    // TODO 临时诊断，修好后删
+    val dbgS = scale
+    val dbgX = tx
+    val dbgY = ty
+    val onDebugNow = rememberUpdatedState(onDebug)
+    SideEffect {
+        onDebugNow.value?.invoke(dbgS, dbgX, dbgY)
     }
 
     LaunchedEffect(resetKey) {
@@ -5199,12 +5219,18 @@ private fun ZoomableBox(
         content(
             Modifier
                 .fillMaxSize()
-                .graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
-                    translationX = tx,
-                    translationY = ty
-                )
+                .drawWithContent {
+                    if (scale != 1f || tx != 0f || ty != 0f) {
+                        val c = drawContext.canvas
+                        c.save()
+                        c.translate(tx, ty)
+                        c.scale(scale, scale, Offset(size.width / 2f, size.height / 2f))
+                        this@drawWithContent.drawContent()
+                        c.restore()
+                    } else {
+                        this@drawWithContent.drawContent()
+                    }
+                }
         )
     }
 }
@@ -5326,37 +5352,66 @@ fun ImageViewer(
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) { page ->
                 var imgAspect by remember(page) { mutableStateOf<Float?>(null) }
-                ZoomableBox(
-                    modifier = Modifier.fillMaxSize(),
-                    aspect = imgAspect,
-                    resetKey = cur,
-                    onTapWhenIdle = onClose
-                ) { layerMod ->
-                    val u = images.getOrNull(page)
-                    if (u != null) {
-                        val req = remember(page, u) {
-                            ImageRequest.Builder(ctx).data(u)
-                                .crossfade(true)
-                                .allowHardware(false)
-                                .size(2048, 2048)
-                                .build()
+                // TODO 临时诊断，修好后删
+                var dbgScale by remember(page) { mutableFloatStateOf(1f) }
+                var dbgTx by remember(page) { mutableFloatStateOf(0f) }
+                var dbgTy by remember(page) { mutableFloatStateOf(0f) }
+                var coilState by remember(page) { mutableStateOf("loading") }
+                Box(Modifier.fillMaxSize()) {
+                    ZoomableBox(
+                        modifier = Modifier.fillMaxSize(),
+                        aspect = imgAspect,
+                        resetKey = cur,
+                        onTapWhenIdle = onClose,
+                        onDebug = { s, x, y ->
+                            dbgScale = s
+                            dbgTx = x
+                            dbgTy = y
                         }
-                        AsyncImage(
-                            model = req,
-                            imageLoader = imageLoader,
-                            contentDescription = null,
-                            contentScale = ContentScale.Fit,
-                            onSuccess = { st ->
-                                val sz = st.painter.intrinsicSize
-                                val iw = sz.width
-                                val ih = sz.height
-                                if (iw.isFinite() && ih.isFinite() && iw > 0f && ih > 0f) {
-                                    imgAspect = iw / ih
-                                }
-                            },
-                            modifier = layerMod
-                        )
+                    ) { layerMod ->
+                        val u = images.getOrNull(page)
+                        if (u != null) {
+                            val req = remember(page, u) {
+                                ImageRequest.Builder(ctx).data(u)
+                                    .crossfade(true)
+                                    .allowHardware(false)
+                                    .size(2048, 2048)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = req,
+                                imageLoader = imageLoader,
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                onLoading = { coilState = "loading" },
+                                onSuccess = { st ->
+                                    coilState = "ok"
+                                    val sz = st.painter.intrinsicSize
+                                    val iw = sz.width
+                                    val ih = sz.height
+                                    if (iw.isFinite() && ih.isFinite() && iw > 0f && ih > 0f) {
+                                        imgAspect = iw / ih
+                                    }
+                                },
+                                onError = { e ->
+                                    val msg = e.result.throwable.message ?: ""
+                                    coilState = "err:" + msg.take(40)
+                                    showTip("图片加载失败：" + msg)
+                                },
+                                modifier = layerMod
+                            )
+                        }
                     }
+                    // TODO 临时诊断，修好后删
+                    Text(
+                        String.format(
+                            java.util.Locale.US, "s=%.3f t=%.1f,%.1f coil=%s",
+                            dbgScale, dbgTx, dbgTy, coilState
+                        ),
+                        color = Color.Gray,
+                        fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+                    )
                 }
             }
             Column(

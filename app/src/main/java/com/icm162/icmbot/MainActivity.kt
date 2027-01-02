@@ -5334,8 +5334,15 @@ fun ImageViewer(
                 ) { layerMod ->
                     val u = images.getOrNull(page)
                     if (u != null) {
+                        val req = remember(page, u) {
+                            ImageRequest.Builder(ctx).data(u)
+                                .crossfade(true)
+                                .allowHardware(false)
+                                .size(2048, 2048)
+                                .build()
+                        }
                         AsyncImage(
-                            model = ImageRequest.Builder(ctx).data(u).crossfade(true).build(),
+                            model = req,
                             imageLoader = imageLoader,
                             contentDescription = null,
                             contentScale = ContentScale.Fit,

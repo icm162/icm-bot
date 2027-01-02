@@ -5226,7 +5226,9 @@ private fun ZoomableBox(
                             val c = drawContext.canvas
                             c.save()
                             c.translate(tx, ty)
-                            c.scale(scale, scale, Offset(size.width / 2f, size.height / 2f))
+                            c.translate(size.width / 2f, size.height / 2f)
+                            c.scale(scale, scale)
+                            c.translate(-size.width / 2f, -size.height / 2f)
                             this@drawWithContent.drawContent()
                             c.restore()
                         } else {

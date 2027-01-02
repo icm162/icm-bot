@@ -5036,6 +5036,7 @@ private fun ZoomableBox(
     resetKey: Any? = null,
     onTapWhenIdle: (() -> Unit)? = null,
     onDebug: ((scale: Float, tx: Float, ty: Float) -> Unit)? = null,
+    canvasTransform: Boolean = false,
     content: @Composable (Modifier) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -5217,20 +5218,31 @@ private fun ZoomableBox(
         contentAlignment = Alignment.Center
     ) {
         content(
-            Modifier
-                .fillMaxSize()
-                .drawWithContent {
-                    if (scale != 1f || tx != 0f || ty != 0f) {
-                        val c = drawContext.canvas
-                        c.save()
-                        c.translate(tx, ty)
-                        c.scale(scale, scale, Offset(size.width / 2f, size.height / 2f))
-                        this@drawWithContent.drawContent()
-                        c.restore()
-                    } else {
-                        this@drawWithContent.drawContent()
+            if (canvasTransform) {
+                Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        if (scale != 1f || tx != 0f || ty != 0f) {
+                            val c = drawContext.canvas
+                            c.save()
+                            c.translate(tx, ty)
+                            c.scale(scale, scale, Offset(size.width / 2f, size.height / 2f))
+                            this@drawWithContent.drawContent()
+                            c.restore()
+                        } else {
+                            this@drawWithContent.drawContent()
+                        }
                     }
-                }
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = tx,
+                        translationY = ty
+                    )
+            }
         )
     }
 }
@@ -5367,7 +5379,8 @@ fun ImageViewer(
                             dbgScale = s
                             dbgTx = x
                             dbgTy = y
-                        }
+                        },
+                        canvasTransform = true
                     ) { layerMod ->
                         val u = images.getOrNull(page)
                         if (u != null) {
